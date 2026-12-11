@@ -1,0 +1,786 @@
+using System;
+using System.Diagnostics;
+using System.Drawing;
+using System.Globalization;
+using System.IO;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+
+namespace LocalBackup
+{
+    internal sealed class MainForm : Form
+    {
+        private static readonly Color Canvas = Color.FromArgb(242, 246, 245);
+        private static readonly Color Card = Color.White;
+        private static readonly Color Input = Color.FromArgb(236, 243, 240);
+        private static readonly Color Ink = Color.FromArgb(24, 43, 42);
+        private static readonly Color Muted = Color.FromArgb(79, 104, 100);
+        private static readonly Color Accent = Color.FromArgb(14, 111, 84);
+        private static readonly Color Warning = Color.FromArgb(165, 63, 39);
+        private static readonly Color Rail = Color.FromArgb(21, 46, 42);
+        private static readonly CultureInfo Russian = CultureInfo.GetCultureInfo("ru-RU");
+        private static readonly DayOfWeek[] Days = {
+            DayOfWeek.Monday, DayOfWeek.Tuesday, DayOfWeek.Wednesday, DayOfWeek.Thursday,
+            DayOfWeek.Friday, DayOfWeek.Saturday, DayOfWeek.Sunday
+        };
+
+        private readonly AppState state;
+        private BackupSettings saved = new BackupSettings();
+        private BackupReport report;
+        private bool busy;
+        private bool legacyTarget;
+        private bool loadingFolders;
+        private bool scheduledProgressVisible;
+        private int statisticsRequest;
+
+        private readonly TextBox source = new TextBox();
+        private readonly TextBox target = new TextBox();
+        private readonly ComboBox mode = new ComboBox();
+        private readonly ComboBox day = new ComboBox();
+        private readonly DateTimePicker date = new DateTimePicker();
+        private readonly DateTimePicker time = new DateTimePicker();
+        private readonly Button sourcePicker = MakeButton("Обзор…", 98, false);
+        private readonly Button targetPicker = MakeButton("Обзор…", 98, false);
+        private readonly Button save = MakeButton("Сохранить настройки", 178, false);
+        private readonly Button run = MakeButton("Копировать сейчас", 168, true);
+        private readonly Button details = MakeButton("Подробнее", 106, false);
+        private readonly Label scheduleNote = MakeLabel("", 9, Muted);
+        private readonly Label reportTitle = MakeLabel("Последний запуск", 12, Ink, true);
+        private readonly Label runNote = MakeLabel("", 9, Muted);
+        private readonly Label copied = MakeLabel("—", 18, Accent, true);
+        private readonly Label existing = MakeLabel("—", 18, Ink, true);
+        private readonly Label errors = MakeLabel("—", 18, Ink, true);
+        private readonly Label title = MakeLabel("Резервное копирование", 22, Ink, true);
+        private readonly Label subtitle = MakeLabel("Выберите папки и запустите копирование.", 10, Muted);
+        private readonly Label destination = MakeLabel("", 10, Accent, true);
+        private readonly Label progressNote = MakeLabel("Ожидание запуска", 10, Muted);
+        private readonly Label progressPercent = MakeLabel("—", 10, Accent, true);
+        private readonly ProgressBar copyProgress = new ProgressBar { Dock = DockStyle.Fill, Margin = Padding.Empty, AccessibleName = "Прогресс копирования" };
+        private readonly Button backupTab = MakeButton("Копирование", 144, false);
+        private readonly Button settingsTab = MakeButton("Настройки", 144, false);
+        private readonly Button refresh = MakeButton("Обновить данные", 145, false);
+        private readonly Label savedSource = MakeLabel("—", 10, Ink);
+        private readonly Label savedTarget = MakeLabel("—", 10, Ink);
+        private readonly Label sourceSize = MakeLabel("—", 20, Ink, true);
+        private readonly Label targetSize = MakeLabel("—", 20, Ink, true);
+        private readonly Label sourceFiles = MakeLabel("—", 10, Muted);
+        private readonly Label targetFiles = MakeLabel("—", 10, Muted);
+        private readonly Label lastSync = MakeLabel("—", 11, Ink, true);
+        private readonly Label savedSchedule = MakeLabel("—", 11, Ink, true);
+        private readonly Timer timer = new Timer { Interval = 1200 };
+        private readonly ToolTip paths = new ToolTip();
+        private Control backupPage;
+        private Control settingsPage;
+
+        public MainForm(AppState state)
+        {
+            this.state = state;
+            Text = "Local Backup";
+            ClientSize = new Size(975, 697);
+            MinimumSize = new Size(865, 728);
+            StartPosition = FormStartPosition.CenterScreen;
+            BackColor = Canvas;
+            ForeColor = Ink;
+            Font = new Font("Segoe UI", 10);
+            AutoScaleMode = AutoScaleMode.Dpi;
+
+            var shell = MakeSingleRow(Padding.Empty, 2);
+            shell.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 182));
+            shell.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            shell.Controls.Add(Navigation(), 0, 0);
+
+            var content = MakeTable(new Padding(24, 18, 24, 14), 1);
+            content.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            AddRow(content, Header(), 76);
+            var pages = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty };
+            backupPage = BackupPage();
+            settingsPage = Dashboard();
+            pages.Controls.Add(settingsPage);
+            pages.Controls.Add(backupPage);
+            int body = content.RowCount++;
+            content.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            content.Controls.Add(pages, 0, body);
+            shell.Controls.Add(content, 1, 0);
+            Controls.Add(shell);
+
+            sourcePicker.Click += delegate { ChooseFolder(source, "Выберите папку с исходными файлами."); };
+            targetPicker.Click += delegate { ChooseFolder(target, "Выберите родительскую папку для резервных копий."); };
+            source.TextChanged += delegate { if (!loadingFolders) ShowDestination(); };
+            target.TextChanged += delegate { OnTargetEdited(); };
+            backupTab.Click += delegate { SelectPage(false); };
+            settingsTab.Click += delegate { SelectPage(true); };
+            refresh.Click += async delegate { await RefreshDashboard(); };
+            mode.SelectedIndexChanged += delegate { UpdateInputs(); ShowSchedule(); };
+            day.SelectedIndexChanged += delegate { ShowSchedule(); };
+            date.ValueChanged += delegate { ShowSchedule(); };
+            time.ValueChanged += delegate { ShowSchedule(); };
+            run.Click += async delegate { await CopyNow(); };
+            save.Click += async delegate { await SaveConfiguration(); };
+            details.Click += delegate { ShowDetails(); };
+            FormClosing += delegate(object sender, FormClosingEventArgs e)
+            {
+                if (busy && e.CloseReason == CloseReason.UserClosing)
+                {
+                    e.Cancel = true;
+                    SetNote("Дождитесь окончания операции.", false);
+                }
+            };
+            timer.Tick += delegate
+            {
+                if (busy) return;
+                if (LoadReport())
+                {
+                    if (report.Scheduled) EndProgress(report);
+                    if (settingsPage.Visible) RefreshDashboardFromEvent();
+                }
+                ShowScheduledProgress();
+                ShowSchedule();
+            };
+            FormClosed += delegate { timer.Dispose(); paths.Dispose(); };
+
+            try { saved = state.LoadSettings(); }
+            catch (Exception ex) { SetNote("Не удалось прочитать настройки: " + ex.Message, true); }
+            LoadFolderFields();
+            mode.SelectedIndex = (int)saved.Mode;
+            day.SelectedIndex = Math.Max(0, Array.IndexOf(Days, saved.Day));
+            date.Value = saved.Date;
+            time.Value = DateTime.Today.AddMinutes(saved.MinuteOfDay);
+            UpdateInputs();
+            ShowSchedule();
+            LoadReport();
+            SelectPage(false);
+            timer.Start();
+        }
+
+        private Control Header()
+        {
+            var header = MakeTable(Padding.Empty, 1);
+            header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            AddRow(header, title, 39);
+            AddRow(header, subtitle, 24);
+            AddRow(header, new Panel(), 0);
+            return header;
+        }
+
+        private Control Navigation()
+        {
+            var rail = MakeTable(new Padding(14, 23, 14, 14), 1);
+            rail.BackColor = Rail;
+            rail.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            var brand = MakeLabel("Local Backup", 15, Color.White, true);
+            brand.Margin = new Padding(10, 0, 0, 9);
+            AddRow(rail, brand, 61);
+            foreach (Button button in new[] { backupTab, settingsTab })
+            {
+                button.Margin = new Padding(1, 3, 1, 3);
+                button.TextAlign = ContentAlignment.MiddleLeft;
+                button.Padding = new Padding(10, 0, 0, 0);
+                button.ForeColor = Color.White;
+                button.FlatAppearance.MouseOverBackColor = Color.FromArgb(47, 86, 74);
+                button.FlatAppearance.MouseDownBackColor = Accent;
+                AddRow(rail, button, 45);
+            }
+            AddRow(rail, new Panel(), 0);
+            return rail;
+        }
+
+        private Control BackupPage()
+        {
+            var panel = MakeTable(Padding.Empty, 1);
+            panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            AddRow(panel, Folders(), 185);
+            AddRow(panel, Schedule(), 123);
+            AddRow(panel, LatestRun(), 174);
+            AddRow(panel, Actions(), 59);
+            AddRow(panel, new Panel(), 0);
+            return panel;
+        }
+
+        private Control Folders()
+        {
+            TableLayoutPanel panel = MakeCard(1);
+            panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            AddRow(panel, MakeLabel("Папки", 12, Ink, true), 24);
+            AddRow(panel, MakeLabel("Источник", 10, Muted), 19);
+            AddRow(panel, PathRow(source, sourcePicker, "Папка-источник"), 33);
+            AddRow(panel, MakeLabel("Куда сохранить", 10, Muted), 22);
+            AddRow(panel, PathRow(target, targetPicker, "Родительская папка копии"), 33);
+            AddRow(panel, destination, 24);
+            AddRow(panel, new Panel { TabStop = false }, 0);
+            return panel;
+        }
+
+        private Control Schedule()
+        {
+            TableLayoutPanel panel = MakeCard(1);
+            panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            AddRow(panel, MakeLabel("Расписание", 12, Ink, true), 26);
+            var fields = MakeSingleRow(new Padding(0, 3, 0, 0), 4);
+            fields.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 201));
+            fields.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 111));
+            fields.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 172));
+            fields.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            SetupCombo(mode, "Периодичность", new[] { "Только вручную", "Каждый день", "Каждую неделю", "Один раз" });
+            SetupCombo(day, "День недели", Array.ConvertAll(Days, d => Russian.DateTimeFormat.GetDayName(d)));
+            SetupDatePicker(date, "Дата запуска", "dd.MM.yyyy");
+            SetupDatePicker(time, "Время запуска", "HH:mm");
+            time.ShowUpDown = true;
+            var extra = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty };
+            extra.Controls.Add(date);
+            extra.Controls.Add(day);
+            fields.Controls.Add(mode, 0, 0);
+            fields.Controls.Add(time, 1, 0);
+            fields.Controls.Add(extra, 2, 0);
+            AddRow(panel, fields, 37);
+            AddRow(panel, scheduleNote, 21);
+            AddRow(panel, MakeLabel("Расписание работает при закрытом окне, пока вы вошли в Windows.", 9, Muted), 20);
+            AddRow(panel, new Panel(), 0);
+            return panel;
+        }
+
+        private Control LatestRun()
+        {
+            TableLayoutPanel panel = MakeCard(1);
+            panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            var top = MakeSingleRow(Padding.Empty, 2);
+            top.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            top.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 106));
+            top.Controls.Add(reportTitle, 0, 0);
+            top.Controls.Add(details, 1, 0);
+            details.Visible = false;
+            AddRow(panel, top, 30);
+
+            var metrics = MakeSingleRow(new Padding(0, 5, 0, 0), 3);
+            for (int i = 0; i < 3; i++) metrics.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f / 3));
+            metrics.Controls.Add(Metric(copied, "Добавлено"), 0, 0);
+            metrics.Controls.Add(Metric(existing, "Уже в копии"), 1, 0);
+            metrics.Controls.Add(Metric(errors, "Ошибки"), 2, 0);
+            AddRow(panel, metrics, 53);
+            var progressLabels = MakeSingleRow(new Padding(0, 3, 0, 0), 2);
+            progressLabels.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            progressLabels.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 64));
+            progressPercent.TextAlign = ContentAlignment.MiddleRight;
+            progressLabels.Controls.Add(progressNote, 0, 0);
+            progressLabels.Controls.Add(progressPercent, 1, 0);
+            AddRow(panel, progressLabels, 27);
+            AddRow(panel, copyProgress, 10);
+            AddRow(panel, new Panel(), 0);
+            return panel;
+        }
+
+        private Control Actions()
+        {
+            var actions = MakeSingleRow(Padding.Empty, 3);
+            actions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            actions.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 189));
+            actions.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 168));
+            save.Margin = new Padding(0, 10, 11, 10);
+            run.Margin = new Padding(0, 10, 0, 10);
+            runNote.AutoEllipsis = true;
+            runNote.Margin = new Padding(0, 0, 12, 0);
+            actions.Controls.Add(runNote, 0, 0);
+            actions.Controls.Add(save, 1, 0);
+            actions.Controls.Add(run, 2, 0);
+            return actions;
+        }
+
+        private Control Dashboard()
+        {
+            var panel = MakeTable(Padding.Empty, 1);
+            panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            var folders = MakeSingleRow(Padding.Empty, 2);
+            folders.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+            folders.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+            var sourceCard = DashboardFolder("Источник", savedSource, sourceSize, sourceFiles);
+            sourceCard.Margin = new Padding(0, 0, 6, 11);
+            var targetCard = DashboardFolder("Резервная копия", savedTarget, targetSize, targetFiles);
+            targetCard.Margin = new Padding(6, 0, 0, 11);
+            folders.Controls.Add(sourceCard, 0, 0);
+            folders.Controls.Add(targetCard, 1, 0);
+            AddRow(panel, folders, 155);
+
+            var schedule = MakeCard(1);
+            schedule.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            AddRow(schedule, MakeLabel("Последняя успешная синхронизация", 10, Muted), 21);
+            AddRow(schedule, lastSync, 30);
+            AddRow(schedule, MakeLabel("Сохранённое расписание", 10, Muted), 21);
+            AddRow(schedule, savedSchedule, 26);
+            AddRow(panel, schedule, 133);
+
+            var config = MakeCard(1);
+            config.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            AddRow(config, MakeLabel("Файл настроек", 12, Ink, true), 27);
+            var location = new TextBox
+            {
+                Text = Path.Combine(state.DirectoryPath, "settings.xml"), Dock = DockStyle.Fill, Margin = Padding.Empty,
+                ReadOnly = true, BackColor = Input, ForeColor = Ink, BorderStyle = BorderStyle.FixedSingle,
+                AccessibleName = "Путь к файлу настроек"
+            };
+            AddRow(config, location, 28);
+            AddRow(config, new Panel(), 0);
+            AddRow(panel, config, 94);
+
+            var actions = MakeSingleRow(new Padding(0, 3, 0, 8), 2);
+            actions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            actions.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 148));
+            actions.Controls.Add(refresh, 1, 0);
+            AddRow(panel, actions, 47);
+            AddRow(panel, new Panel(), 0);
+            return panel;
+        }
+
+        private static TableLayoutPanel DashboardFolder(string name, Label path, Label size, Label files)
+        {
+            var card = MakeCard(1);
+            card.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            AddRow(card, MakeLabel(name, 12, Ink, true), 26);
+            AddRow(card, path, 24);
+            AddRow(card, size, 45);
+            AddRow(card, files, 22);
+            AddRow(card, new Panel(), 0);
+            return card;
+        }
+
+        private void SelectPage(bool dashboard)
+        {
+            backupPage.Visible = !dashboard;
+            settingsPage.Visible = dashboard;
+            backupTab.BackColor = dashboard ? Rail : Accent;
+            settingsTab.BackColor = dashboard ? Accent : Rail;
+            title.Text = dashboard ? "Сохранённые настройки" : "Резервное копирование";
+            subtitle.Text = dashboard ? "Сведения о папках и последней синхронизации." : "Выберите папки и запустите копирование.";
+            AcceptButton = dashboard ? null : run;
+            if (dashboard) RefreshDashboardFromEvent();
+        }
+
+        private async void RefreshDashboardFromEvent() { await RefreshDashboard(); }
+
+        private async Task RefreshDashboard()
+        {
+            int request = ++statisticsRequest;
+            refresh.Enabled = false;
+            try
+            {
+                BackupSettings profile = state.LoadSettings();
+                savedSource.Text = profile.Source ?? "Папка не сохранена";
+                savedTarget.Text = profile.Target ?? "Папка не сохранена";
+                paths.SetToolTip(savedSource, profile.Source);
+                paths.SetToolTip(savedTarget, profile.Target);
+                lastSync.Text = profile.LastSyncUtc.HasValue
+                    ? profile.LastSyncUtc.Value.ToLocalTime().ToString("dd.MM.yyyy 'в' HH:mm", Russian)
+                    : "Ещё не зарегистрирована";
+                savedSchedule.Text = ScheduleDescription(profile);
+                sourceSize.Text = string.IsNullOrEmpty(profile.Source) ? "—" : "Считаю…";
+                targetSize.Text = string.IsNullOrEmpty(profile.Target) ? "—" : "Считаю…";
+                sourceFiles.Text = targetFiles.Text = "";
+                FolderTotals[] totals = await Task.Run(() => new[]
+                {
+                    BackupEngine.Measure(profile.Source, profile.SourceVolume),
+                    BackupEngine.Measure(profile.Target, profile.TargetVolume, profile.TargetRoot)
+                });
+                if (IsDisposed || request != statisticsRequest) return;
+                ShowTotals(profile.Source, totals[0], sourceSize, sourceFiles);
+                ShowTotals(profile.Target, totals[1], targetSize, targetFiles);
+            }
+            catch (Exception ex)
+            {
+                if (IsDisposed || request != statisticsRequest) return;
+                sourceSize.Text = targetSize.Text = "—";
+                sourceFiles.Text = "Ошибка чтения данных: " + ex.Message;
+            }
+            finally { if (!IsDisposed && request == statisticsRequest) refresh.Enabled = true; }
+        }
+
+        private static void ShowTotals(string path, FolderTotals totals, Label size, Label files)
+        {
+            if (string.IsNullOrEmpty(path)) return;
+            if (totals.Errors > 0 && totals.Files == 0)
+            {
+                size.Text = "—";
+                files.Text = "Папка недоступна";
+                return;
+            }
+            string[] units = { "Б", "КБ", "МБ", "ГБ", "ТБ" };
+            double bytes = totals.Bytes;
+            int index = 0;
+            while (bytes >= 1024 && index < units.Length - 1) { bytes /= 1024; index++; }
+            size.Text = bytes.ToString(index == 0 ? "N0" : "0.##", Russian) + " " + units[index];
+            files.Text = "Файлов: " + totals.Files.ToString("N0", Russian) +
+                (totals.Errors > 0 ? " · неполные данные" : "");
+        }
+
+        private static string ScheduleDescription(BackupSettings profile)
+        {
+            string clock = DateTime.Today.AddMinutes(profile.MinuteOfDay).ToString("HH:mm", Russian);
+            switch (profile.Mode)
+            {
+                case ScheduleMode.Daily: return "Каждый день в " + clock;
+                case ScheduleMode.Weekly: return Russian.DateTimeFormat.GetDayName(profile.Day) + " в " + clock;
+                case ScheduleMode.Once: return profile.Date.ToString("dd.MM.yyyy", Russian) + " в " + clock;
+                default: return "Только вручную";
+            }
+        }
+
+        private static Control Metric(Label value, string caption)
+        {
+            var metric = MakeTable(Padding.Empty, 1);
+            metric.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            AddRow(metric, value, 29);
+            AddRow(metric, MakeLabel(caption, 9, Muted), 18);
+            return metric;
+        }
+
+        private static Control PathRow(TextBox input, Button button, string name)
+        {
+            var row = MakeSingleRow(Padding.Empty, 2);
+            row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            row.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 110));
+            input.Dock = DockStyle.Fill;
+            input.Margin = new Padding(0, 4, 12, 0);
+            input.Font = new Font("Segoe UI", 11);
+            input.BackColor = Input;
+            input.ForeColor = Ink;
+            input.BorderStyle = BorderStyle.FixedSingle;
+            input.AccessibleName = name;
+            button.AccessibleName = "Выбрать: " + name;
+            button.Margin = new Padding(0, 1, 0, 1);
+            row.Controls.Add(input, 0, 0);
+            row.Controls.Add(button, 1, 0);
+            return row;
+        }
+
+        private static void SetupCombo(ComboBox combo, string name, string[] items)
+        {
+            combo.Dock = DockStyle.Top;
+            combo.Margin = new Padding(0, 0, 12, 0);
+            combo.DropDownStyle = ComboBoxStyle.DropDownList;
+            combo.FlatStyle = FlatStyle.Flat;
+            combo.ForeColor = Ink;
+            combo.BackColor = Input;
+            combo.AccessibleName = name;
+            combo.Items.AddRange(items);
+        }
+
+        private static void SetupDatePicker(DateTimePicker picker, string name, string format)
+        {
+            picker.Dock = DockStyle.Top;
+            picker.Margin = new Padding(0, 0, 12, 0);
+            picker.AccessibleName = name;
+            picker.Format = DateTimePickerFormat.Custom;
+            picker.CustomFormat = format;
+        }
+
+        private void ChooseFolder(TextBox field, string description)
+        {
+            using (var dialog = new FolderBrowserDialog { Description = description, ShowNewFolderButton = field == target })
+            {
+                if (Directory.Exists(field.Text)) dialog.SelectedPath = field.Text;
+                if (dialog.ShowDialog(this) == DialogResult.OK)
+                {
+                    field.Text = dialog.SelectedPath;
+                    if (field == target) legacyTarget = false;
+                    ShowDestination();
+                }
+            }
+        }
+
+        private void LoadFolderFields()
+        {
+            loadingFolders = true;
+            source.Text = saved.Source ?? "";
+            target.Text = saved.TargetRoot ?? saved.Target ?? "";
+            legacyTarget = saved.TargetRoot == null && !string.IsNullOrEmpty(saved.Target);
+            loadingFolders = false;
+            ShowDestination();
+        }
+
+        private void OnTargetEdited()
+        {
+            if (loadingFolders) return;
+            legacyTarget = false;
+            ShowDestination();
+        }
+
+        private void ShowDestination()
+        {
+            string from = source.Text.Trim();
+            string to = target.Text.Trim();
+            if (from.Length == 0 || to.Length == 0)
+            {
+                destination.Text = "Папка копии получит имя источника.";
+                paths.SetToolTip(destination, null);
+                return;
+            }
+            try
+            {
+                destination.Text = legacyTarget
+                    ? "Сохранённый путь копии  ·  " + to
+                    : "Итоговый путь  ·  " + BackupEngine.DestinationPath(from, to);
+            }
+            catch (ArgumentException) { destination.Text = "Проверьте пути к папкам."; }
+            paths.SetToolTip(destination, destination.Text);
+        }
+
+        private BackupSettings Draft()
+        {
+            string from = source.Text.Trim();
+            string to = target.Text.Trim();
+            return new BackupSettings
+            {
+                Source = from,
+                Target = legacyTarget ? to : null,
+                TargetRoot = legacyTarget ? null : to,
+                SourceVolume = string.Equals(from.TrimEnd('\\'), (saved.Source ?? "").TrimEnd('\\'), StringComparison.OrdinalIgnoreCase) ? saved.SourceVolume : null,
+                TargetVolume = string.Equals(to.TrimEnd('\\'), (saved.TargetRoot ?? saved.Target ?? "").TrimEnd('\\'), StringComparison.OrdinalIgnoreCase) ? saved.TargetVolume : null,
+                Mode = (ScheduleMode)mode.SelectedIndex,
+                Day = Days[day.SelectedIndex],
+                Date = date.Value.Date,
+                MinuteOfDay = time.Value.Hour * 60 + time.Value.Minute
+            };
+        }
+
+        private async Task CopyNow()
+        {
+            BackupSettings folders = Draft();
+            SetBusy(true, "Проверяю папки…");
+            ShowProgress(new BackupProgress { Scanning = true });
+            var throttle = Stopwatch.StartNew();
+            var progress = new Progress<BackupProgress>(update => { if (busy) ShowProgress(update); });
+            try
+            {
+                BackupReport result = await Task.Run(() => BackupJob.RunManual(state, folders, update =>
+                {
+                    if (!update.Scanning && update.Percent < 100 && throttle.ElapsedMilliseconds < 120) return;
+                    throttle.Restart();
+                    ((IProgress<BackupProgress>)progress).Report(update);
+                }));
+                saved = state.LoadSettings();
+                ShowReport(result);
+                EndProgress(result);
+                if (settingsPage.Visible) RefreshDashboardFromEvent();
+                SetNote(result.Errors > 0 ? "Копирование завершилось с ошибками." :
+                    result.Copied > 0 ? "Копирование завершено." : "Новых файлов нет.", result.Errors > 0);
+            }
+            catch (Exception ex) { EndProgress(null); SetNote(ex.Message, true); }
+            finally { SetBusy(false, null); }
+        }
+
+        private async Task SaveConfiguration()
+        {
+            BackupSettings settings = Draft();
+            SetBusy(true, "Сохраняю настройки…");
+            try
+            {
+                await Task.Run(() => BackupJob.SaveConfiguration(state, settings, Application.ExecutablePath));
+                saved = settings;
+                LoadFolderFields();
+                ShowSchedule();
+                if (settingsPage.Visible) RefreshDashboardFromEvent();
+                SetNote("Настройки сохранены.", false);
+            }
+            catch (Exception ex)
+            {
+                SetNote("Ошибка сохранения.", true);
+                MessageBox.Show(this, ex.Message, "Local Backup", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+            finally { SetBusy(false, null); }
+        }
+
+        private bool LoadReport()
+        {
+            try
+            {
+                BackupReport latest = state.LoadReport();
+                if (latest == null || (report != null && latest.FinishedUtc == report.FinishedUtc)) return false;
+                ShowReport(latest);
+                return true;
+            }
+            catch (Exception ex) { SetNote("Не удалось прочитать результат: " + ex.Message, true); }
+            return false;
+        }
+
+        private void ShowProgress(BackupProgress progress)
+        {
+            if (progress.Scanning)
+            {
+                copyProgress.Style = ProgressBarStyle.Marquee;
+                progressNote.Text = "Сканирую файлы…";
+                progressPercent.Text = "";
+                return;
+            }
+            copyProgress.Style = ProgressBarStyle.Continuous;
+            copyProgress.Value = progress.Percent;
+            progressPercent.Text = progress.Percent + " %";
+            progressNote.Text = progress.ProcessedFiles.ToString("N0", Russian) + " / " +
+                progress.TotalFiles.ToString("N0", Russian) + " файлов" +
+                (string.IsNullOrEmpty(progress.File) ? "" : "  ·  " + progress.File);
+        }
+
+        private void ShowScheduledProgress()
+        {
+            try
+            {
+                BackupProgress progress = state.LoadProgress();
+                if (progress != null)
+                {
+                    scheduledProgressVisible = true;
+                    ShowProgress(progress);
+                }
+                else if (scheduledProgressVisible)
+                {
+                    scheduledProgressVisible = false;
+                    EndProgress(report);
+                }
+            }
+            catch (IOException) { }
+            catch (InvalidOperationException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+
+        private void EndProgress(BackupReport result)
+        {
+            bool checkedFolders = result != null && (result.FoldersBound || result.Scheduled && result.Errors == 0);
+            copyProgress.Style = ProgressBarStyle.Continuous;
+            copyProgress.Value = checkedFolders ? 100 : 0;
+            progressPercent.Text = checkedFolders ? "100 %" : "—";
+            progressNote.Text = result == null || result.Errors > 0
+                ? "Копирование завершилось с ошибками."
+                : result.Copied == 0 ? "Новых файлов нет." : "Копирование завершено.";
+        }
+
+        private void ShowReport(BackupReport latest)
+        {
+            report = latest;
+            reportTitle.Text = "Последний запуск  ·  " + latest.FinishedUtc.ToLocalTime().ToString("dd.MM.yyyy HH:mm", Russian) +
+                (latest.Scheduled ? "  ·  по расписанию" : "  ·  вручную");
+            copied.Text = latest.Copied.ToString("N0", Russian);
+            existing.Text = latest.Existing.ToString("N0", Russian);
+            errors.Text = latest.Errors.ToString("N0", Russian);
+            errors.ForeColor = latest.Errors != 0 ? Warning : Ink;
+            details.Visible = latest.Errors > 0 || latest.Links > 0;
+        }
+
+        private void ShowDetails()
+        {
+            if (report == null) return;
+            using (var window = new Form())
+            {
+                window.Text = "Подробности последнего запуска";
+                window.ClientSize = new Size(630, 330);
+                window.StartPosition = FormStartPosition.CenterParent;
+                window.Padding = new Padding(14);
+                window.BackColor = Canvas;
+                window.MinimizeBox = false;
+                window.ShowInTaskbar = false;
+                var text = new TextBox
+                {
+                    Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Dock = DockStyle.Fill,
+                    BackColor = Card, ForeColor = Ink, Font = new Font("Segoe UI", 10),
+                    Text = (report.Links > 0 ? "Пропущено ссылок и точек подключения: " + report.Links + Environment.NewLine + Environment.NewLine : "") +
+                        string.Join(Environment.NewLine + Environment.NewLine, report.Details) +
+                        (report.Errors > report.Details.Count ? Environment.NewLine + "Показаны первые " + report.Details.Count + " ошибок." : "")
+                };
+                window.Controls.Add(text);
+                window.KeyPreview = true;
+                window.KeyDown += delegate(object sender, KeyEventArgs e) { if (e.KeyCode == Keys.Escape) window.Close(); };
+                window.ShowDialog(this);
+            }
+        }
+
+        private void ShowSchedule()
+        {
+            bool edited = mode.SelectedIndex != (int)saved.Mode;
+            if (mode.SelectedIndex > 0)
+            {
+                edited |= time.Value.Hour * 60 + time.Value.Minute != saved.MinuteOfDay;
+                edited |= mode.SelectedIndex == (int)ScheduleMode.Weekly && day.SelectedIndex >= 0 && Days[day.SelectedIndex] != saved.Day;
+                edited |= mode.SelectedIndex == (int)ScheduleMode.Once && date.Value.Date != saved.Date.Date;
+            }
+            if (edited)
+            {
+                scheduleNote.Text = "Изменения вступят в силу после сохранения.";
+                return;
+            }
+            if (saved.Mode == ScheduleMode.Manual)
+            {
+                scheduleNote.Text = "Автоматический запуск выключен.";
+                return;
+            }
+            DateTime next = TaskSchedule.NextOccurrence(saved, DateTime.Now);
+            scheduleNote.Text = saved.Mode == ScheduleMode.Once && next <= DateTime.Now
+                ? "Дата сохранённого запуска прошла."
+                : "Сохранённое расписание  ·  ближайшая дата " + next.ToString("dd.MM.yyyy 'в' HH:mm", Russian);
+        }
+
+        private void SetBusy(bool active, string message)
+        {
+            busy = active;
+            UpdateInputs();
+            if (message != null) SetNote(message, false);
+            UseWaitCursor = active;
+        }
+
+        private void SetNote(string message, bool warning)
+        {
+            runNote.Text = message;
+            runNote.ForeColor = warning ? Warning : Muted;
+            runNote.AccessibleDescription = message;
+        }
+
+        private void UpdateInputs()
+        {
+            source.Enabled = target.Enabled = sourcePicker.Enabled = targetPicker.Enabled = !busy;
+            mode.Enabled = run.Enabled = save.Enabled = !busy;
+            time.Enabled = !busy && mode.SelectedIndex > 0;
+            day.Visible = mode.SelectedIndex == (int)ScheduleMode.Weekly;
+            date.Visible = mode.SelectedIndex == (int)ScheduleMode.Once;
+            day.Enabled = date.Enabled = !busy;
+        }
+
+        private static TableLayoutPanel MakeCard(int columns)
+        {
+            var panel = MakeTable(new Padding(16, 9, 16, 10), columns);
+            panel.Margin = new Padding(0, 0, 0, 11);
+            panel.BackColor = Card;
+            return panel;
+        }
+
+        private static TableLayoutPanel MakeTable(Padding padding, int columns)
+        {
+            return new TableLayoutPanel { ColumnCount = columns, Dock = DockStyle.Fill, Padding = padding, Margin = Padding.Empty };
+        }
+
+        private static TableLayoutPanel MakeSingleRow(Padding padding, int columns)
+        {
+            TableLayoutPanel table = MakeTable(padding, columns);
+            table.RowCount = 1;
+            table.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            return table;
+        }
+
+        private static void AddRow(TableLayoutPanel table, Control control, int height)
+        {
+            int row = table.RowCount++;
+            table.RowStyles.Add(new RowStyle(SizeType.Absolute, height));
+            table.Controls.Add(control, 0, row);
+        }
+
+        private static Label MakeLabel(string text, float size, Color foreground, bool bold = false)
+        {
+            return new Label { Text = text, Dock = DockStyle.Fill, Margin = Padding.Empty, AutoEllipsis = true,
+                TextAlign = ContentAlignment.MiddleLeft, ForeColor = foreground,
+                Font = new Font("Segoe UI", size, bold ? FontStyle.Bold : FontStyle.Regular) };
+        }
+
+        private static Button MakeButton(string text, int width, bool primary)
+        {
+            var button = new Button { Text = text, Width = width, Dock = DockStyle.Fill, Margin = Padding.Empty, FlatStyle = FlatStyle.Flat,
+                BackColor = primary ? Accent : Input, ForeColor = primary ? Canvas : Ink, UseVisualStyleBackColor = false,
+                Font = new Font("Segoe UI", 9, primary ? FontStyle.Bold : FontStyle.Regular) };
+            button.FlatAppearance.BorderSize = 0;
+            button.FlatAppearance.MouseOverBackColor = primary ? Color.FromArgb(18, 132, 98) : Color.FromArgb(220, 236, 229);
+            button.FlatAppearance.MouseDownBackColor = primary ? Color.FromArgb(10, 87, 67) : Color.FromArgb(208, 227, 219);
+            return button;
+        }
+    }
+}
