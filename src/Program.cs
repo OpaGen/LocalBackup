@@ -14,17 +14,16 @@ namespace LocalBackup
         {
             EnableLongPaths();
             string data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LocalBackup");
-            AppState state = new AppState(data);
+            var profiles = new ProfileStore(data);
             if (args.Length != 0)
             {
-                if (args.Length != 2 || args[0] != "--scheduled") return 3;
-                try { return BackupJob.RunScheduled(state, args[1]); }
+                try { return profiles.RunScheduled(args); }
                 catch { return 3; }
             }
 
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            Application.Run(new MainForm(state));
+            Application.Run(new MainForm(profiles));
             return 0;
         }
 

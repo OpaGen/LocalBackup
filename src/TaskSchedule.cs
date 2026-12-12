@@ -28,7 +28,7 @@ namespace LocalBackup
             return time > now ? time : time.AddDays(1);
         }
 
-        public static XElement Definition(BackupSettings settings, string executable, string sid, DateTime now)
+        public static XElement Definition(BackupSettings settings, string executable, string sid, DateTime now, string profileId = null)
         {
             DateTime next = NextOccurrence(settings, now);
             if (next <= now) throw new ArgumentException("Выберите дату и время в будущем.");
@@ -45,7 +45,7 @@ namespace LocalBackup
             }
 
             return Element("Task",
-                Element("RegistrationInfo", Element("Description", "Local Backup — добавление новых файлов в резервную папку.")),
+                Element("RegistrationInfo", Element("Description", "Local Backup — " + ProfileStore.DisplayName(settings))),
                 Element("Triggers", trigger),
                 Element("Principals", Element("Principal", new XAttribute("id", "LocalBackupUser"), Element("UserId", sid),
                     Element("LogonType", "InteractiveToken"), Element("RunLevel", "LeastPrivilege"))),
@@ -53,17 +53,23 @@ namespace LocalBackup
                     Element("DisallowStartIfOnBatteries", false), Element("StopIfGoingOnBatteries", false),
                     Element("StartWhenAvailable", true), Element("ExecutionTimeLimit", "PT0S")),
                 Element("Actions", new XAttribute("Context", "LocalBackupUser"),
-                    Element("Exec", Element("Command", executable), Element("Arguments", "--scheduled " + settings.Revision))));
+                    Element("Exec", Element("Command", executable),
+                        Element("Arguments", "--scheduled " + (profileId == null ? "" : profileId + " ") + settings.Revision))));
         }
 
-        public static void Apply(BackupSettings settings, string executable)
+        public static string Name(string sid, string profileId)
+        {
+            return "Local Backup - " + sid + (profileId == null ? "" : " - " + profileId);
+        }
+
+        public static void Apply(BackupSettings settings, string executable, string profileId = null)
         {
             try
             {
                 using (WindowsIdentity identity = WindowsIdentity.GetCurrent())
                 {
                     string sid = identity.User.Value;
-                    string taskName = "Local Backup - " + sid;
+                    string taskName = Name(sid, profileId);
                     dynamic service = Activator.CreateInstance(Type.GetTypeFromProgID("Schedule.Service", true));
                     service.Connect();
                     dynamic folder = service.GetFolder("\\");
@@ -78,7 +84,7 @@ namespace LocalBackup
                     }
                     else
                     {
-                        string xml = Definition(settings, executable, sid, DateTime.Now).ToString(SaveOptions.DisableFormatting);
+                        string xml = Definition(settings, executable, sid, DateTime.Now, profileId).ToString(SaveOptions.DisableFormatting);
                         folder.RegisterTask(taskName, xml, CreateOrUpdate, sid, null, InteractiveToken, null);
                     }
                 }

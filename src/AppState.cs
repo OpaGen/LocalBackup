@@ -10,12 +10,15 @@ namespace LocalBackup
     {
         private readonly string directory;
 
-        public AppState(string directory)
+        public AppState(string directory, string profileId = null)
         {
             this.directory = directory;
+            ProfileId = profileId;
         }
 
         public string DirectoryPath { get { return directory; } }
+        public string ProfileId { get; private set; }
+        public bool HasSettings { get { return File.Exists(Path.Combine(directory, "settings.xml")); } }
 
         public BackupSettings LoadSettings() { return Read<BackupSettings>("settings.xml") ?? new BackupSettings(); }
         public BackupReport LoadReport() { return Read<BackupReport>("last-run.xml"); }
@@ -39,12 +42,12 @@ namespace LocalBackup
             catch (System.ComponentModel.Win32Exception) { return null; }
         }
 
-        public FileStream TryLock()
+        public FileStream TryLock(string lockName = "operation.lock")
         {
             Directory.CreateDirectory(directory);
             try
             {
-                return new FileStream(Path.Combine(directory, "operation.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+                return new FileStream(Path.Combine(directory, lockName), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
             }
             catch (IOException ex)
             {
@@ -90,30 +93,21 @@ namespace LocalBackup
 
     internal static class BackupJob
     {
-        public static BackupReport RunManual(AppState state, BackupSettings folders, Action<BackupProgress> progress)
+        public static BackupReport RunManual(AppState state, BackupSettings expected, Action<BackupProgress> progress)
         {
             using (FileStream held = state.TryLock())
             {
                 if (held == null) throw new IOException("Резервное копирование уже выполняется.");
                 BackupSettings saved = state.LoadSettings();
-                BackupReport report = BackupEngine.Run(folders, progress);
-                state.SaveReport(report);
-                if (report.FoldersBound && saved.Mode == ScheduleMode.Manual)
-                {
-                    if (!SamePair(saved, folders)) saved.LastSyncUtc = null;
-                    saved.Source = folders.Source;
-                    saved.Target = folders.Target;
-                    saved.TargetRoot = folders.TargetRoot;
-                    saved.SourceVolume = folders.SourceVolume;
-                    saved.TargetVolume = folders.TargetVolume;
-                    if (report.Errors == 0) saved.LastSyncUtc = report.FinishedUtc;
-                    state.SaveSettings(saved);
-                }
-                else if (report.Errors == 0 && SamePair(saved, folders))
+                if (!SamePair(saved, expected))
+                    throw new IOException("Папки задания изменились в другом окне. Откройте задание заново перед запуском.");
+                BackupReport report = BackupEngine.Run(saved, progress);
+                if (report.Errors == 0)
                 {
                     saved.LastSyncUtc = report.FinishedUtc;
                     state.SaveSettings(saved);
                 }
+                state.SaveReport(report);
                 return report;
             }
         }
@@ -167,7 +161,7 @@ namespace LocalBackup
             }
         }
 
-        public static void SaveConfiguration(AppState state, BackupSettings settings, string executable)
+        public static void SaveConfiguration(AppState state, BackupSettings settings, string executable, Action<BackupSettings> validate = null)
         {
             using (FileStream held = state.TryLock())
             {
@@ -186,11 +180,15 @@ namespace LocalBackup
                 }
                 else
                     BackupEngine.BindFolders(settings);
+                if (validate != null && !disabling) validate(settings);
                 settings.LastSyncUtc = SamePair(old, settings) ? old.LastSyncUtc : null;
-                bool changesSchedule = old.Mode != ScheduleMode.Manual || settings.Mode != ScheduleMode.Manual;
-                settings.Revision = settings.Mode == ScheduleMode.Manual ? null : Guid.NewGuid().ToString("N");
+                bool expiredOnce = old.Mode == ScheduleMode.Once && settings.Mode == ScheduleMode.Once &&
+                    old.Date.Date == settings.Date.Date && old.MinuteOfDay == settings.MinuteOfDay &&
+                    TaskSchedule.NextOccurrence(settings, DateTime.Now) <= DateTime.Now;
+                bool changesSchedule = !expiredOnce && (old.Mode != ScheduleMode.Manual || settings.Mode != ScheduleMode.Manual);
+                settings.Revision = expiredOnce ? old.Revision : settings.Mode == ScheduleMode.Manual ? null : Guid.NewGuid().ToString("N");
 
-                if (changesSchedule) TaskSchedule.Apply(settings, executable);
+                if (changesSchedule) TaskSchedule.Apply(settings, executable, state.ProfileId);
                 try
                 {
                     state.SaveSettings(settings);
@@ -199,7 +197,7 @@ namespace LocalBackup
                 {
                     if (changesSchedule)
                     {
-                        try { TaskSchedule.Apply(old, executable); }
+                        try { TaskSchedule.Apply(old, executable, state.ProfileId); }
                         catch (Exception rollbackError)
                         {
                             throw new IOException("Не удалось сохранить настройки и восстановить расписание. " +

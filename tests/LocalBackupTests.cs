@@ -39,6 +39,13 @@ internal static class LocalBackupTests
         Test("Daily trigger uses the next occurrence in local time", DailySchedule);
         Test("Weekly trigger uses the selected weekday", WeeklySchedule);
         Test("One-time trigger keeps the chosen date and time", OneTimeSchedule);
+        Test("Existing installations appear as an editable first job", LegacyProfile);
+        Test("Editing one profile leaves the other profile intact", SeparateProfiles);
+        Test("Scheduled arguments select exactly one profile", ScheduledProfile);
+        Test("Profiles cannot mix files in overlapping destinations", OverlappingProfiles);
+        Test("A new scheduled job waits for its first settings save", ScheduledFirstSave);
+        Test("A job cannot copy another job's output as its own input", DependentProfiles);
+        Test("A manual job refuses to copy a folder pair changed in another window", ChangedProfile);
         Console.WriteLine("{0}/{1} passed", count - failures, count);
         return failures == 0 ? 0 : 1;
     }
@@ -69,6 +76,150 @@ internal static class LocalBackupTests
         Equal("original", File.ReadAllText(Path.Combine(f.Target, "changed.txt")));
         Equal("keep this", File.ReadAllText(Path.Combine(f.Target, "removed.txt")));
         Equal("new", File.ReadAllText(Path.Combine(f.Target, "added.txt")));
+    }
+
+    private static void LegacyProfile(Fixture f)
+    {
+        f.State.SaveSettings(f.Settings);
+        var profiles = new ProfileStore(f.StatePath);
+        AppState legacy = profiles.List().Single();
+        Equal<string>(null, legacy.ProfileId);
+        Equal(f.Settings.Source, legacy.LoadSettings().Source);
+        Equal(f.Settings.Target, legacy.LoadSettings().Target);
+        profiles.Save(legacy, new BackupSettings { Name = "Старое задание", Source = f.Source, Target = f.Target }, "Local Backup.exe");
+        Equal("Старое задание", f.State.LoadSettings().Name);
+        BackupSettings settings = f.State.LoadSettings();
+        settings.Mode = ScheduleMode.Weekly;
+        settings.Revision = "original";
+        f.State.SaveSettings(settings);
+        File.WriteAllText(Path.Combine(f.Source, "sample.txt"), "legacy");
+        Equal(0, profiles.RunScheduled(new[] { "--scheduled", "original" }));
+        Equal("legacy", File.ReadAllText(Path.Combine(f.Target, "sample.txt")));
+    }
+
+    private static void SeparateProfiles(Fixture f)
+    {
+        var profiles = new ProfileStore(f.StatePath);
+        AppState music = profiles.NewProfile();
+        AppState photos = profiles.NewProfile();
+        string photoSource = Directory.CreateDirectory(Path.Combine(f.Source, "photos")).FullName;
+        var first = new BackupSettings { Name = "Музыка", Source = f.Source, TargetRoot = f.Target };
+        var second = new BackupSettings { Name = "Фото", Source = photoSource, TargetRoot = f.Target };
+        profiles.Save(music, first, "Local Backup.exe");
+        profiles.Save(photos, second, "Local Backup.exe");
+        File.WriteAllText(Path.Combine(photoSource, "image.txt"), "photo");
+        Equal(1, BackupJob.RunManual(photos, photos.LoadSettings(), null).Copied);
+        first.Name = "Архив музыки";
+        profiles.Save(music, first, "Local Backup.exe");
+        var reopened = new ProfileStore(f.StatePath);
+        Equal(2, reopened.List().Count);
+        Equal("Архив музыки", reopened.Open(music.ProfileId).LoadSettings().Name);
+        Equal("Фото", reopened.Open(photos.ProfileId).LoadSettings().Name);
+        Equal(1, reopened.Open(photos.ProfileId).LoadReport().Copied);
+        Equal<BackupReport>(null, reopened.Open(music.ProfileId).LoadReport());
+    }
+
+    private static void ScheduledProfile(Fixture f)
+    {
+        var profiles = new ProfileStore(f.StatePath);
+        AppState first = profiles.NewProfile();
+        AppState second = profiles.NewProfile();
+        string firstTarget = Directory.CreateDirectory(Path.Combine(f.Target, "first")).FullName;
+        string secondTarget = Directory.CreateDirectory(Path.Combine(f.Target, "second")).FullName;
+        var firstSettings = new BackupSettings { Source = f.Source, Target = firstTarget, Mode = ScheduleMode.Daily, Revision = "first" };
+        var secondSettings = new BackupSettings { Source = f.Source, Target = secondTarget, Mode = ScheduleMode.Weekly, Revision = "second" };
+        first.SaveSettings(firstSettings);
+        second.SaveSettings(secondSettings);
+        File.WriteAllText(Path.Combine(f.Source, "example"), "profile");
+        XElement definition = TaskSchedule.Definition(secondSettings, @"D:\LocalBackup.exe", "S-1-5-21-1",
+            new DateTime(2026, 12, 14), second.ProfileId);
+        XNamespace ns = "http://schemas.microsoft.com/windows/2004/02/mit/task";
+        Equal("--scheduled " + second.ProfileId + " second", definition.Descendants(ns + "Arguments").Single().Value);
+        Equal(false, TaskSchedule.Name("SID", first.ProfileId) == TaskSchedule.Name("SID", second.ProfileId));
+        Equal(3, profiles.RunScheduled(new[] { "--scheduled", "..", "second" }));
+        Equal(0, profiles.RunScheduled(new[] { "--scheduled", second.ProfileId, "first" }));
+        Equal(false, File.Exists(Path.Combine(secondTarget, "example")));
+        Equal(0, profiles.RunScheduled(new[] { "--scheduled", second.ProfileId, "second" }));
+        Equal(false, File.Exists(Path.Combine(firstTarget, "example")));
+        Equal("profile", File.ReadAllText(Path.Combine(secondTarget, "example")));
+    }
+
+    private static void OverlappingProfiles(Fixture f)
+    {
+        var profiles = new ProfileStore(f.StatePath);
+        var first = new BackupSettings { Name = "Первое", Source = f.Source, TargetRoot = f.Target };
+        var second = new BackupSettings { Name = "Второе", Source = f.Source, TargetRoot = f.Target };
+        profiles.Save(profiles.NewProfile(), first, "Local Backup.exe");
+        try { profiles.Save(profiles.NewProfile(), second, "Local Backup.exe"); }
+        catch (IOException ex)
+        {
+            Equal(true, ex.Message.Contains("Перво"));
+            Equal(1, profiles.List().Count);
+            return;
+        }
+        throw new Exception("Two profiles accepted the same effective destination.");
+    }
+
+    private static void ScheduledFirstSave(Fixture f)
+    {
+        var profiles = new ProfileStore(f.StatePath);
+        AppState profile = profiles.NewProfile();
+        File.WriteAllText(Path.Combine(f.Source, "sample.txt"), "first save");
+        Task<int> run;
+        using (var started = new ManualResetEventSlim())
+        using (FileStream held = profile.TryLock())
+        {
+            run = Task.Run(() =>
+            {
+                started.Set();
+                return profiles.RunScheduled(new[] { "--scheduled", profile.ProfileId, "first-save" });
+            });
+            Equal(true, started.Wait(3000));
+            Equal(false, run.Wait(250));
+            profile.SaveSettings(new BackupSettings
+            {
+                Source = f.Source, Target = f.Target, Mode = ScheduleMode.Once, Revision = "first-save"
+            });
+        }
+        Equal(true, run.Wait(5000));
+        Equal(0, run.Result);
+        Equal("first save", File.ReadAllText(Path.Combine(f.Target, "sample.txt")));
+    }
+
+    private static void DependentProfiles(Fixture f)
+    {
+        var profiles = new ProfileStore(f.StatePath);
+        profiles.Save(profiles.NewProfile(), new BackupSettings { Name = "Первое", Source = f.Source, TargetRoot = f.Target }, "Local Backup.exe");
+        try
+        {
+            profiles.Save(profiles.NewProfile(), new BackupSettings { Name = "Второе", Source = f.Target, TargetRoot = f.Source }, "Local Backup.exe");
+        }
+        catch (IOException ex)
+        {
+            Equal(true, ex.Message.Contains("Перво"));
+            Equal(1, profiles.List().Count);
+            return;
+        }
+        throw new Exception("Jobs can feed each other’s backup tree.");
+    }
+
+    private static void ChangedProfile(Fixture f)
+    {
+        var profiles = new ProfileStore(f.StatePath);
+        AppState profile = profiles.NewProfile();
+        var before = new BackupSettings { Name = "Задание", Source = f.Source, TargetRoot = f.Target };
+        profiles.Save(profile, before, "Local Backup.exe");
+        string other = Directory.CreateDirectory(Path.Combine(f.Target, "elsewhere")).FullName;
+        profiles.Save(profile, new BackupSettings { Name = "Задание", Source = f.Source, TargetRoot = other }, "Local Backup.exe");
+        File.WriteAllText(Path.Combine(f.Source, "sample.txt"), "sample");
+        try { BackupJob.RunManual(profile, before, null); }
+        catch (IOException ex)
+        {
+            Equal(true, ex.Message.Contains("изменились"));
+            Equal<BackupReport>(null, profile.LoadReport());
+            return;
+        }
+        throw new Exception("A stale editor was able to run the wrong folder pair.");
     }
 
     private static void NestedDestination(Fixture f)
@@ -108,6 +259,8 @@ internal static class LocalBackupTests
     private static void DashboardSettings(Fixture f)
     {
         f.Settings.TargetRoot = f.Target;
+        f.Settings.Name = "Архив";
+        new ProfileStore(f.StatePath).Save(f.State, f.Settings, "Local Backup.exe");
         string item = Path.Combine(f.Source, "file.txt");
         File.WriteAllText(item, "file");
         Equal(1, BackupJob.RunManual(f.State, f.Settings, null).Copied);

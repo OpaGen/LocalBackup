@@ -11,6 +11,7 @@ namespace LocalBackup
 
     public sealed class BackupSettings
     {
+        public string Name { get; set; }
         public string Source { get; set; }
         public string Target { get; set; }
         public string TargetRoot { get; set; }
@@ -90,14 +91,8 @@ namespace LocalBackup
             VerifyVolume(settings.SourceVolume, sourceVolume, "источник");
             VerifyVolume(settings.TargetVolume, targetVolume, "папка копии");
 
-            if (string.Equals(sourceVolume, targetVolume, StringComparison.OrdinalIgnoreCase))
-            {
-                string sourceRelative = source.Substring(2).TrimEnd('\\') + "\\";
-                string targetRelative = target.Substring(2).TrimEnd('\\') + "\\";
-                if (sourceRelative.StartsWith(targetRelative, StringComparison.OrdinalIgnoreCase) ||
-                    targetRelative.StartsWith(sourceRelative, StringComparison.OrdinalIgnoreCase))
-                    throw new IOException("Выберите отдельные папки. Одна папка не может находиться внутри другой.");
-            }
+            if (PathsOverlap(source, sourceVolume, target, targetVolume))
+                throw new IOException("Выберите отдельные папки. Одна папка не может находиться внутри другой.");
 
             CheckDirectory(target, targetRoot, false);
             settings.Source = source;
@@ -105,6 +100,22 @@ namespace LocalBackup
             if (settings.TargetRoot != null) settings.TargetRoot = targetRoot;
             settings.SourceVolume = sourceVolume;
             settings.TargetVolume = targetVolume;
+        }
+
+        public static bool PathsOverlap(string first, string firstVolume, string second, string secondVolume)
+        {
+            if (string.IsNullOrEmpty(first) || string.IsNullOrEmpty(second)) return false;
+            if (!string.IsNullOrEmpty(firstVolume) && !string.IsNullOrEmpty(secondVolume))
+            {
+                if (!string.Equals(firstVolume, secondVolume, StringComparison.OrdinalIgnoreCase)) return false;
+                first = first.Substring(2);
+                second = second.Substring(2);
+            }
+
+            first = first.TrimEnd('\\') + "\\";
+            second = second.TrimEnd('\\') + "\\";
+            return first.StartsWith(second, StringComparison.OrdinalIgnoreCase) ||
+                second.StartsWith(first, StringComparison.OrdinalIgnoreCase);
         }
 
         public static string DestinationPath(string source, string targetRoot)
