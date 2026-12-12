@@ -22,9 +22,11 @@ namespace LocalBackup
 
         public BackupSettings LoadSettings() { return Read<BackupSettings>("settings.xml") ?? new BackupSettings(); }
         public BackupReport LoadReport() { return Read<BackupReport>("last-run.xml"); }
+        public BackupInventory LoadInventory() { return Read<BackupInventory>("inventory.xml"); }
 
         public void SaveSettings(BackupSettings settings) { Write("settings.xml", settings); }
         public void SaveReport(BackupReport report) { Write("last-run.xml", report); }
+        public void SaveInventory(BackupInventory inventory) { Write("inventory.xml", inventory); }
         public void SaveProgress(BackupProgress progress) { Write("progress.xml", progress); }
         public void ClearProgress() { File.Delete(Path.Combine(directory, "progress.xml")); }
 
@@ -99,9 +101,9 @@ namespace LocalBackup
             {
                 if (held == null) throw new IOException("Резервное копирование уже выполняется.");
                 BackupSettings saved = state.LoadSettings();
-                if (!SamePair(saved, expected))
-                    throw new IOException("Папки задания изменились в другом окне. Откройте задание заново перед запуском.");
-                BackupReport report = BackupEngine.Run(saved, progress);
+                if (!SamePair(saved, expected) || !(saved.Rules ?? new BackupRules()).SameAs(expected.Rules ?? new BackupRules()))
+                    throw new IOException("Настройки задания изменились в другом окне. Откройте задание заново перед запуском.");
+                BackupReport report = BackupEngine.Run(saved, progress, state);
                 if (report.Errors == 0)
                 {
                     saved.LastSyncUtc = report.FinishedUtc;
@@ -141,7 +143,7 @@ namespace LocalBackup
                             try { state.SaveProgress(progress); }
                             catch (IOException) { }
                             catch (UnauthorizedAccessException) { }
-                        });
+                        }, state);
                         report.Scheduled = true;
                         if (report.Errors == 0)
                         {
@@ -167,6 +169,8 @@ namespace LocalBackup
             {
                 if (held == null) throw new IOException("Дождитесь окончания копирования и сохраните настройки ещё раз.");
                 BackupSettings old = state.LoadSettings();
+                if (settings.Rules == null) settings.Rules = new BackupRules();
+                settings.Rules.Validate();
                 bool disabling = old.Mode != ScheduleMode.Manual && settings.Mode == ScheduleMode.Manual &&
                     (settings.TargetRoot == null) == (old.TargetRoot == null) &&
                     SamePath(settings.Source, old.Source) && SamePath(settings.TargetRoot ?? settings.Target, old.TargetRoot ?? old.Target);

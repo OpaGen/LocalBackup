@@ -28,12 +28,14 @@ namespace LocalBackup
         private AppState state;
         private JobItem currentJob;
         private BackupSettings saved = new BackupSettings();
+        private BackupRules rules = new BackupRules();
         private BackupReport report;
         private bool busy;
         private bool legacyTarget;
         private bool loadingFolders;
         private bool scheduledProgressVisible;
         private int statisticsRequest;
+        private string historyLocation;
 
         private sealed class JobItem
         {
@@ -65,11 +67,15 @@ namespace LocalBackup
         private readonly Button save = MakeButton("Сохранить настройки", 178, false);
         private readonly Button run = MakeButton("Копировать сейчас", 168, true);
         private readonly Button details = MakeButton("Подробнее", 106, false);
+        private readonly Button editRules = MakeButton("Правила копирования…", 174, false);
+        private readonly Button openHistory = MakeButton("Открыть историю версий", 181, false);
         private readonly Label scheduleNote = MakeLabel("", 9, Muted);
         private readonly Label reportTitle = MakeLabel("Последний запуск", 12, Ink, true);
         private readonly Label runNote = MakeLabel("", 9, Muted);
         private readonly Label copied = MakeLabel("—", 18, Accent, true);
         private readonly Label existing = MakeLabel("—", 18, Ink, true);
+        private readonly Label updated = MakeLabel("—", 18, Ink, true);
+        private readonly Label removed = MakeLabel("—", 18, Ink, true);
         private readonly Label errors = MakeLabel("—", 18, Ink, true);
         private readonly Label title = MakeLabel("Резервное копирование", 22, Ink, true);
         private readonly Label subtitle = MakeLabel("Выберите папки и запустите копирование.", 10, Muted);
@@ -88,6 +94,7 @@ namespace LocalBackup
         private readonly Label targetFiles = MakeLabel("—", 10, Muted);
         private readonly Label lastSync = MakeLabel("—", 11, Ink, true);
         private readonly Label savedSchedule = MakeLabel("—", 11, Ink, true);
+        private readonly Label savedRules = MakeLabel("—", 10, Ink);
         private readonly Timer timer = new Timer { Interval = 1200 };
         private readonly ToolTip paths = new ToolTip();
         private Control backupPage;
@@ -141,6 +148,8 @@ namespace LocalBackup
             run.Click += async delegate { await CopyNow(); };
             save.Click += async delegate { await SaveConfiguration(); };
             details.Click += delegate { ShowDetails(); };
+            editRules.Click += delegate { EditRules(); };
+            openHistory.Click += delegate { OpenHistory(); };
             FormClosing += delegate(object sender, FormClosingEventArgs e)
             {
                 if (busy && e.CloseReason == CloseReason.UserClosing)
@@ -248,7 +257,12 @@ namespace LocalBackup
         {
             TableLayoutPanel panel = MakeCard(1);
             panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            AddRow(panel, MakeLabel("Расписание", 12, Ink, true), 26);
+            var heading = MakeSingleRow(Padding.Empty, 2);
+            heading.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            heading.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 174));
+            heading.Controls.Add(MakeLabel("Расписание", 12, Ink, true), 0, 0);
+            heading.Controls.Add(editRules, 1, 0);
+            AddRow(panel, heading, 26);
             var fields = MakeSingleRow(new Padding(0, 3, 0, 0), 4);
             fields.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 201));
             fields.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 111));
@@ -284,11 +298,13 @@ namespace LocalBackup
             details.Visible = false;
             AddRow(panel, top, 30);
 
-            var metrics = MakeSingleRow(new Padding(0, 5, 0, 0), 3);
-            for (int i = 0; i < 3; i++) metrics.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f / 3));
+            var metrics = MakeSingleRow(new Padding(0, 5, 0, 0), 5);
+            for (int i = 0; i < 5; i++) metrics.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 20));
             metrics.Controls.Add(Metric(copied, "Добавлено"), 0, 0);
-            metrics.Controls.Add(Metric(existing, "Уже в копии"), 1, 0);
-            metrics.Controls.Add(Metric(errors, "Ошибки"), 2, 0);
+            metrics.Controls.Add(Metric(updated, "Обновлено"), 1, 0);
+            metrics.Controls.Add(Metric(removed, "Удалено"), 2, 0);
+            metrics.Controls.Add(Metric(existing, "Уже в копии"), 3, 0);
+            metrics.Controls.Add(Metric(errors, "Ошибки"), 4, 0);
             AddRow(panel, metrics, 53);
             var progressLabels = MakeSingleRow(new Padding(0, 3, 0, 0), 2);
             progressLabels.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -340,6 +356,17 @@ namespace LocalBackup
             AddRow(schedule, MakeLabel("Сохранённое расписание", 10, Muted), 21);
             AddRow(schedule, savedSchedule, 26);
             AddRow(panel, schedule, 133);
+
+            var copyRules = MakeCard(1);
+            copyRules.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            var rulesHeading = MakeSingleRow(Padding.Empty, 2);
+            rulesHeading.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            rulesHeading.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 181));
+            rulesHeading.Controls.Add(MakeLabel("Правила копирования", 12, Ink, true), 0, 0);
+            rulesHeading.Controls.Add(openHistory, 1, 0);
+            AddRow(copyRules, rulesHeading, 31);
+            AddRow(copyRules, savedRules, 26);
+            AddRow(panel, copyRules, 91);
 
             var config = MakeCard(1);
             config.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -431,7 +458,7 @@ namespace LocalBackup
             copyProgress.Value = 0;
             progressPercent.Text = "—";
             progressNote.Text = "Ожидание запуска";
-            copied.Text = existing.Text = errors.Text = "—";
+            copied.Text = updated.Text = removed.Text = existing.Text = errors.Text = "—";
             reportTitle.Text = "Последний запуск";
             details.Visible = false;
             SetNote("", false);
@@ -481,13 +508,17 @@ namespace LocalBackup
                     ? profile.LastSyncUtc.Value.ToLocalTime().ToString("dd.MM.yyyy 'в' HH:mm", Russian)
                     : "Ещё не зарегистрирована";
                 savedSchedule.Text = ScheduleDescription(profile);
+                savedRules.Text = DescribeRules(profile.Rules ?? new BackupRules());
+                string history = string.IsNullOrEmpty(profile.Target) ? null : BackupHistory.Location(profile.Target, state.ProfileId);
+                historyLocation = history;
+                openHistory.Enabled = history != null && Directory.Exists(BackupEngine.WindowsPath(history));
                 sourceSize.Text = string.IsNullOrEmpty(profile.Source) ? "—" : "Считаю…";
                 targetSize.Text = string.IsNullOrEmpty(profile.Target) ? "—" : "Считаю…";
                 sourceFiles.Text = targetFiles.Text = "";
                 FolderTotals[] totals = await Task.Run(() => new[]
                 {
                     BackupEngine.Measure(profile.Source, profile.SourceVolume),
-                    BackupEngine.Measure(profile.Target, profile.TargetVolume, profile.TargetRoot)
+                    BackupEngine.Measure(profile.Target, profile.TargetVolume, profile.TargetRoot, history == null ? null : Path.GetFileName(history))
                 });
                 if (IsDisposed || request != statisticsRequest) return;
                 ShowTotals(profile.Source, totals[0], sourceSize, sourceFiles);
@@ -500,6 +531,33 @@ namespace LocalBackup
                 sourceFiles.Text = "Ошибка чтения данных: " + ex.Message;
             }
             finally { if (!IsDisposed && request == statisticsRequest) refresh.Enabled = true; }
+        }
+
+        private static string DescribeRules(BackupRules value)
+        {
+            var parts = new System.Collections.Generic.List<string>();
+            if (value.UpdateChanged || value.KeepVersions) parts.Add("Обновление файлов");
+            if (value.DeleteRemoved) parts.Add("Удаление вслед за источником");
+            if (value.KeepVersions) parts.Add("Версий на файл: " + value.VersionLimit);
+            if (value.VerifyContents) parts.Add("SHA-256");
+            return parts.Count == 0 ? "Только добавление новых файлов" : string.Join("  ·  ", parts);
+        }
+
+        private void EditRules()
+        {
+            using (var dialog = new RulesDialog(currentJob.Name, rules))
+            {
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                rules = dialog.Result;
+                SetNote("Сохраните настройки, чтобы применить правила.", false);
+            }
+        }
+
+        private void OpenHistory()
+        {
+            if (historyLocation == null) return;
+            try { Process.Start(new ProcessStartInfo { FileName = historyLocation, UseShellExecute = true }); }
+            catch (Exception ex) { MessageBox.Show(this, ex.Message, "История версий", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
         }
 
         private static void ShowTotals(string path, FolderTotals totals, Label size, Label files)
@@ -605,6 +663,7 @@ namespace LocalBackup
         {
             loadingFolders = true;
             jobName.Text = fields.Name ?? currentJob.Name;
+            rules = fields.Rules ?? new BackupRules();
             source.Text = fields.Source ?? "";
             target.Text = fields.TargetRoot ?? fields.Target ?? "";
             mode.SelectedIndex = (int)fields.Mode;
@@ -653,6 +712,7 @@ namespace LocalBackup
             return new BackupSettings
             {
                 Name = jobName.Text.Trim(),
+                Rules = rules,
                 Source = from,
                 Target = legacyTarget ? to : null,
                 TargetRoot = legacyTarget ? null : to,
@@ -668,6 +728,7 @@ namespace LocalBackup
         private bool HasEdits(BackupSettings draft)
         {
             return draft.Name != (saved.Name ?? ProfileStore.DisplayName(saved)) ||
+                !draft.Rules.SameAs(saved.Rules ?? new BackupRules()) ||
                 !PathsMatch(draft.Source, saved.Source) ||
                 !PathsMatch(draft.TargetRoot, saved.TargetRoot) ||
                 draft.TargetRoot == null && !PathsMatch(draft.Target, saved.Target) ||
@@ -701,8 +762,7 @@ namespace LocalBackup
                 ShowReport(result);
                 EndProgress(result);
                 if (settingsPage.Visible) RefreshDashboardFromEvent();
-                SetNote(result.Errors > 0 ? "Копирование завершилось с ошибками." :
-                    result.Copied > 0 ? "Копирование завершено." : "Новых файлов нет.", result.Errors > 0);
+                SetNote(ResultMessage(result), result.Errors > 0);
             }
             catch (Exception ex) { EndProgress(null); SetNote(ex.Message, true); }
             finally { SetBusy(false, null); }
@@ -794,9 +854,13 @@ namespace LocalBackup
             copyProgress.Style = ProgressBarStyle.Continuous;
             copyProgress.Value = checkedFolders ? 100 : 0;
             progressPercent.Text = checkedFolders ? "100 %" : "—";
-            progressNote.Text = result == null || result.Errors > 0
-                ? "Копирование завершилось с ошибками."
-                : result.Copied == 0 ? "Новых файлов нет." : "Копирование завершено.";
+            progressNote.Text = ResultMessage(result);
+        }
+
+        private static string ResultMessage(BackupReport result)
+        {
+            if (result == null || result.Errors > 0) return "Копирование завершилось с ошибками.";
+            return result.Copied + result.Updated + result.Deleted == 0 ? "Изменений в копии нет." : "Копирование завершено.";
         }
 
         private void ShowReport(BackupReport latest)
@@ -805,10 +869,12 @@ namespace LocalBackup
             reportTitle.Text = "Последний запуск  ·  " + latest.FinishedUtc.ToLocalTime().ToString("dd.MM.yyyy HH:mm", Russian) +
                 (latest.Scheduled ? "  ·  по расписанию" : "  ·  вручную");
             copied.Text = latest.Copied.ToString("N0", Russian);
+            updated.Text = latest.Updated.ToString("N0", Russian);
+            removed.Text = latest.Deleted.ToString("N0", Russian);
             existing.Text = latest.Existing.ToString("N0", Russian);
             errors.Text = latest.Errors.ToString("N0", Russian);
             errors.ForeColor = latest.Errors != 0 ? Warning : Ink;
-            details.Visible = latest.Errors > 0 || latest.Links > 0;
+            details.Visible = latest.Errors > 0 || latest.Links > 0 || latest.DeletionSkipped;
         }
 
         private void ShowDetails()
@@ -827,7 +893,8 @@ namespace LocalBackup
                 {
                     Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Dock = DockStyle.Fill,
                     BackColor = Card, ForeColor = Ink, Font = new Font("Segoe UI", 10),
-                    Text = (report.Links > 0 ? "Пропущено ссылок и точек подключения: " + report.Links + Environment.NewLine + Environment.NewLine : "") +
+                    Text = (report.DeletionSkipped ? "Удаление из копии пропущено из-за ошибок при проверке." + Environment.NewLine + Environment.NewLine : "") +
+                        (report.Links > 0 ? "Пропущено ссылок и точек подключения: " + report.Links + Environment.NewLine + Environment.NewLine : "") +
                         string.Join(Environment.NewLine + Environment.NewLine, report.Details) +
                         (report.Errors > report.Details.Count ? Environment.NewLine + "Показаны первые " + report.Details.Count + " ошибок." : "")
                 };
@@ -882,6 +949,7 @@ namespace LocalBackup
         private void UpdateInputs()
         {
             jobName.Enabled = jobList.Enabled = addJob.Enabled = !busy;
+            editRules.Enabled = !busy;
             source.Enabled = target.Enabled = sourcePicker.Enabled = targetPicker.Enabled = !busy;
             mode.Enabled = run.Enabled = save.Enabled = !busy;
             time.Enabled = !busy && mode.SelectedIndex > 0;

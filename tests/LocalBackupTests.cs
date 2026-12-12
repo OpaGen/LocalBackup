@@ -46,6 +46,20 @@ internal static class LocalBackupTests
         Test("A new scheduled job waits for its first settings save", ScheduledFirstSave);
         Test("A job cannot copy another job's output as its own input", DependentProfiles);
         Test("A manual job refuses to copy a folder pair changed in another window", ChangedProfile);
+        Test("Changed files replace the active copy and keep only the configured number of versions", RetainedVersions);
+        Test("Mirror removes only files tracked by that job", SafeRemoval);
+        Test("Mirror leaves the backup intact if scanning or copying fails", RemovalOnFailure);
+        Test("SHA-256 detects changes with the same length and date", VerifiedContent);
+        Test("A removed file can be recovered from version history", ArchiveRemoval);
+        Test("Mirror protects backup edits even with unchanged length and timestamp", EditedBackupNotRemoved);
+        Test("Matching timestamps do not let mirror adopt an unrelated file", ExistingDifferentContent);
+        Test("A stale editor cannot start a job after its deletion rules changed", StaleRules);
+        Test("Damaged tracking data cannot trigger any deletion", DamagedInventory);
+        Test("Read-only backup files can be updated", ReadOnlyUpdate);
+        Test("Read-only tracked copies can be removed", ReadOnlyDelete);
+        Test("Verification detects a changed NTFS named stream", ChangedNamedStream);
+        Test("Mirror protects edits to NTFS named streams", ProtectNamedStream);
+        Test("History stays bounded even if another file cannot be copied", VersionCapWithErrors);
         Console.WriteLine("{0}/{1} passed", count - failures, count);
         return failures == 0 ? 0 : 1;
     }
@@ -110,11 +124,14 @@ internal static class LocalBackupTests
         File.WriteAllText(Path.Combine(photoSource, "image.txt"), "photo");
         Equal(1, BackupJob.RunManual(photos, photos.LoadSettings(), null).Copied);
         first.Name = "Архив музыки";
+        first.Rules.DeleteRemoved = true;
         profiles.Save(music, first, "Local Backup.exe");
         var reopened = new ProfileStore(f.StatePath);
         Equal(2, reopened.List().Count);
         Equal("Архив музыки", reopened.Open(music.ProfileId).LoadSettings().Name);
         Equal("Фото", reopened.Open(photos.ProfileId).LoadSettings().Name);
+        Equal(true, reopened.Open(music.ProfileId).LoadSettings().Rules.DeleteRemoved);
+        Equal(false, reopened.Open(photos.ProfileId).LoadSettings().Rules.DeleteRemoved);
         Equal(1, reopened.Open(photos.ProfileId).LoadReport().Copied);
         Equal<BackupReport>(null, reopened.Open(music.ProfileId).LoadReport());
     }
@@ -220,6 +237,251 @@ internal static class LocalBackupTests
             return;
         }
         throw new Exception("A stale editor was able to run the wrong folder pair.");
+    }
+
+    private static BackupReport RunWithRules(Fixture f, BackupRules options)
+    {
+        BackupSettings settings = f.State.HasSettings ? f.State.LoadSettings() : f.Settings;
+        settings.Name = "Policy fixture";
+        settings.Rules = options;
+        new ProfileStore(f.StatePath).Save(f.State, settings, "Local Backup.exe");
+        return BackupJob.RunManual(f.State, settings, null);
+    }
+
+    private static void RetainedVersions(Fixture f)
+    {
+        var rules = new BackupRules { KeepVersions = true, VersionLimit = 2 };
+        string source = Path.Combine(f.Source, "sample.txt");
+        string target = Path.Combine(f.Target, "sample.txt");
+        File.WriteAllText(source, "aaa");
+        Equal(1, RunWithRules(f, rules).Copied);
+        for (int i = 1; i <= 3; i++)
+        {
+            File.WriteAllText(source, new string('b', 3 + i));
+            BackupReport result = RunWithRules(f, rules);
+            if (result.Errors != 0) throw new Exception(string.Join(Environment.NewLine, result.Details));
+            Equal(1, result.Updated);
+        }
+        Equal("bbbbbb", File.ReadAllText(target));
+        string[] oldCopies = Directory.GetFiles(@"\\?\" + BackupHistory.Location(f.Target, f.State.ProfileId), "sample.txt", SearchOption.AllDirectories)
+            .Select(File.ReadAllText).OrderBy(text => text.Length).ToArray();
+        Equal("bbbb,bbbbb", string.Join(",", oldCopies));
+    }
+
+    private static void SafeRemoval(Fixture f)
+    {
+        string source = Path.Combine(f.Source, "tracked.txt");
+        string target = Path.Combine(f.Target, "tracked.txt");
+        string unrelated = Path.Combine(f.Target, "foreign.txt");
+        File.WriteAllText(source, "tracked");
+        File.WriteAllText(unrelated, "user file");
+        var rules = new BackupRules { DeleteRemoved = true };
+        Equal(1, RunWithRules(f, rules).Copied);
+        File.Delete(source);
+        Equal(1, RunWithRules(f, rules).Deleted);
+        Equal(false, File.Exists(target));
+        Equal("user file", File.ReadAllText(unrelated));
+    }
+
+    private static void RemovalOnFailure(Fixture f)
+    {
+        var rules = new BackupRules { DeleteRemoved = true };
+        string missing = Path.Combine(f.Source, "tracked.txt");
+        File.WriteAllText(missing, "tracked");
+        Equal(1, RunWithRules(f, rules).Copied);
+        File.Delete(missing);
+        using (var locked = File.Open(Path.Combine(f.Source, "locked.txt"), FileMode.Create, FileAccess.ReadWrite, FileShare.None))
+        {
+            BackupReport result = RunWithRules(f, rules);
+            Equal(true, result.Errors > 0);
+            Equal(0, result.Deleted);
+        }
+        Equal(true, File.Exists(Path.Combine(f.Target, "tracked.txt")));
+    }
+
+    private static void VerifiedContent(Fixture f)
+    {
+        var rules = new BackupRules { UpdateChanged = true, VerifyContents = true };
+        string source = Path.Combine(f.Source, "sample.txt");
+        File.WriteAllText(source, "AAA");
+        Equal(1, RunWithRules(f, rules).Copied);
+        string target = Path.Combine(f.Target, "sample.txt");
+        DateTime sameTime = File.GetLastWriteTimeUtc(target);
+        File.WriteAllText(source, "BBB");
+        File.SetLastWriteTimeUtc(source, sameTime);
+        BackupReport result = RunWithRules(f, rules);
+        if (result.Errors != 0) throw new Exception(string.Join(Environment.NewLine, result.Details));
+        Equal(1, result.Updated);
+        Equal("BBB", File.ReadAllText(target));
+    }
+
+    private static void ArchiveRemoval(Fixture f)
+    {
+        var rules = new BackupRules { DeleteRemoved = true, KeepVersions = true };
+        string source = Path.Combine(f.Source, "sample.txt");
+        File.WriteAllText(source, "recoverable");
+        Equal(1, RunWithRules(f, rules).Copied);
+        File.Delete(source);
+        Equal(1, RunWithRules(f, rules).Deleted);
+        Equal(false, File.Exists(Path.Combine(f.Target, "sample.txt")));
+        string archived = Directory.GetFiles(@"\\?\" + BackupHistory.Location(f.Target, f.State.ProfileId), "sample.txt", SearchOption.AllDirectories).Single();
+        Equal("recoverable", File.ReadAllText(archived));
+    }
+
+    private static void EditedBackupNotRemoved(Fixture f)
+    {
+        var rules = new BackupRules { DeleteRemoved = true };
+        string source = Path.Combine(f.Source, "sample.txt");
+        string target = Path.Combine(f.Target, "sample.txt");
+        File.WriteAllText(source, "AAAA");
+        Equal(1, RunWithRules(f, rules).Copied);
+        DateTime sameTime = File.GetLastWriteTimeUtc(target);
+        File.WriteAllText(target, "BBBB");
+        File.SetLastWriteTimeUtc(target, sameTime);
+        File.Delete(source);
+        Equal(0, RunWithRules(f, rules).Deleted);
+        Equal("BBBB", File.ReadAllText(target));
+    }
+
+    private static void ExistingDifferentContent(Fixture f)
+    {
+        var rules = new BackupRules { DeleteRemoved = true };
+        string source = Path.Combine(f.Source, "sample.txt");
+        string target = Path.Combine(f.Target, "sample.txt");
+        File.WriteAllText(source, "AAAA");
+        File.WriteAllText(target, "BBBB");
+        File.SetLastWriteTimeUtc(target, File.GetLastWriteTimeUtc(source));
+        Equal(1, RunWithRules(f, rules).Existing);
+        File.Delete(source);
+        Equal(0, RunWithRules(f, rules).Deleted);
+        Equal("BBBB", File.ReadAllText(target));
+    }
+
+    private static void StaleRules(Fixture f)
+    {
+        var profiles = new ProfileStore(f.StatePath);
+        f.Settings.Name = "Задание";
+        profiles.Save(f.State, f.Settings, "Local Backup.exe");
+        BackupSettings updated = f.State.LoadSettings();
+        updated.Rules.DeleteRemoved = true;
+        profiles.Save(f.State, updated, "Local Backup.exe");
+        try { BackupJob.RunManual(f.State, f.Settings, null); }
+        catch (IOException ex)
+        {
+            Equal(true, ex.Message.Contains("изменились"));
+            return;
+        }
+        throw new Exception("Stale settings unexpectedly started a different policy.");
+    }
+
+    private static void DamagedInventory(Fixture f)
+    {
+        var rules = new BackupRules { DeleteRemoved = true };
+        string source = Path.Combine(f.Source, "sample.txt");
+        string target = Path.Combine(f.Target, "sample.txt");
+        File.WriteAllText(source, "tracked");
+        Equal(1, RunWithRules(f, rules).Copied);
+        BackupInventory inventory = f.State.LoadInventory();
+        inventory.Files.Add(new TrackedFile { RelativePath = @"..\bad.txt", Digest = inventory.Files[0].Digest });
+        f.State.SaveInventory(inventory);
+        File.Delete(source);
+        BackupReport result = RunWithRules(f, rules);
+        Equal(0, result.Deleted);
+        Equal(true, result.DeletionSkipped);
+        Equal("tracked", File.ReadAllText(target));
+    }
+
+    private static void ReadOnlyUpdate(Fixture f)
+    {
+        var rules = new BackupRules { UpdateChanged = true };
+        string source = Path.Combine(f.Source, "readonly.txt");
+        string target = Path.Combine(f.Target, "readonly.txt");
+        try
+        {
+            File.WriteAllText(source, "old");
+            File.SetAttributes(source, FileAttributes.ReadOnly);
+            Equal(1, RunWithRules(f, rules).Copied);
+            File.SetAttributes(source, FileAttributes.Normal);
+            File.WriteAllText(source, "new contents");
+            Equal(1, RunWithRules(f, rules).Updated);
+            Equal("new contents", File.ReadAllText(target));
+        }
+        finally
+        {
+            if (File.Exists(source)) File.SetAttributes(source, FileAttributes.Normal);
+            if (File.Exists(target)) File.SetAttributes(target, FileAttributes.Normal);
+        }
+    }
+
+    private static void ReadOnlyDelete(Fixture f)
+    {
+        var rules = new BackupRules { DeleteRemoved = true };
+        string source = Path.Combine(f.Source, "readonly.txt");
+        string target = Path.Combine(f.Target, "readonly.txt");
+        try
+        {
+            File.WriteAllText(source, "old");
+            File.SetAttributes(source, FileAttributes.ReadOnly);
+            Equal(1, RunWithRules(f, rules).Copied);
+            File.SetAttributes(source, FileAttributes.Normal);
+            File.Delete(source);
+            Equal(1, RunWithRules(f, rules).Deleted);
+            Equal(false, File.Exists(target));
+        }
+        finally
+        {
+            if (File.Exists(source)) File.SetAttributes(source, FileAttributes.Normal);
+            if (File.Exists(target)) File.SetAttributes(target, FileAttributes.Normal);
+        }
+    }
+
+    private static void ChangedNamedStream(Fixture f)
+    {
+        var rules = new BackupRules { UpdateChanged = true, VerifyContents = true };
+        string source = Path.Combine(f.Source, "sample.txt");
+        File.WriteAllText(source, "same");
+        using (var stream = OpenNamedStream(source, true))
+        using (var writer = new StreamWriter(stream)) writer.Write("first");
+        Equal(1, RunWithRules(f, rules).Copied);
+        using (var stream = OpenNamedStream(source, true))
+        using (var writer = new StreamWriter(stream)) writer.Write("second");
+        Equal(1, RunWithRules(f, rules).Updated);
+        using (var stream = OpenNamedStream(Path.Combine(f.Target, "sample.txt"), false))
+        using (var reader = new StreamReader(stream)) Equal("second", reader.ReadToEnd());
+    }
+
+    private static void ProtectNamedStream(Fixture f)
+    {
+        var rules = new BackupRules { DeleteRemoved = true };
+        string source = Path.Combine(f.Source, "sample.txt");
+        string target = Path.Combine(f.Target, "sample.txt");
+        File.WriteAllText(source, "same");
+        Equal(1, RunWithRules(f, rules).Copied);
+        using (var stream = OpenNamedStream(target, true))
+        using (var writer = new StreamWriter(stream)) writer.Write("backup-only data");
+        File.Delete(source);
+        Equal(0, RunWithRules(f, rules).Deleted);
+        Equal(true, File.Exists(target));
+    }
+
+    private static void VersionCapWithErrors(Fixture f)
+    {
+        var rules = new BackupRules { KeepVersions = true, VersionLimit = 1 };
+        string source = Path.Combine(f.Source, "sample.txt");
+        File.WriteAllText(source, "original");
+        Equal(1, RunWithRules(f, rules).Copied);
+        using (var locked = File.Open(Path.Combine(f.Source, "locked.bin"), FileMode.Create, FileAccess.ReadWrite, FileShare.None))
+        {
+            File.WriteAllText(source, "updated once");
+            Equal(1, RunWithRules(f, rules).Updated);
+            File.WriteAllText(source, "updated a second time");
+            BackupReport result = RunWithRules(f, rules);
+            Equal(1, result.Updated);
+            Equal(1, result.Errors);
+        }
+        string path = Directory.GetFiles(@"\\?\" + BackupHistory.Location(f.Target, f.State.ProfileId),
+            "sample.txt", SearchOption.AllDirectories).Single();
+        Equal("updated once", File.ReadAllText(path));
     }
 
     private static void NestedDestination(Fixture f)

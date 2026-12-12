@@ -12,6 +12,7 @@ namespace LocalBackup
     public sealed class BackupSettings
     {
         public string Name { get; set; }
+        public BackupRules Rules { get; set; }
         public string Source { get; set; }
         public string Target { get; set; }
         public string TargetRoot { get; set; }
@@ -26,6 +27,7 @@ namespace LocalBackup
 
         public BackupSettings()
         {
+            Rules = new BackupRules();
             Day = DayOfWeek.Monday;
             Date = DateTime.Today.AddDays(1);
             MinuteOfDay = 20 * 60;
@@ -38,6 +40,9 @@ namespace LocalBackup
         public DateTime FinishedUtc { get; set; }
         public bool Scheduled { get; set; }
         public int Copied { get; set; }
+        public int Updated { get; set; }
+        public int Deleted { get; set; }
+        public bool DeletionSkipped { get; set; }
         public int Existing { get; set; }
         public int Links { get; set; }
         public int Errors { get; set; }
@@ -126,7 +131,7 @@ namespace LocalBackup
             return Path.Combine(targetRoot, name);
         }
 
-        public static FolderTotals Measure(string folder, string expectedVolume = null, string parent = null)
+        public static FolderTotals Measure(string folder, string expectedVolume = null, string parent = null, string excludedFolder = null)
         {
             var totals = new FolderTotals();
             if (string.IsNullOrWhiteSpace(folder)) return totals;
@@ -155,6 +160,7 @@ namespace LocalBackup
                         {
                             FileAttributes attrs = File.GetAttributes(WindowsPath(entry));
                             if ((attrs & Link) != 0) continue;
+                            if (current == folder && string.Equals(Path.GetFileName(entry), excludedFolder, StringComparison.OrdinalIgnoreCase)) continue;
                             if ((attrs & DirectoryFlag) != 0)
                                 pending.Push(entry.StartsWith(ExtendedPath, StringComparison.Ordinal) ? entry.Substring(ExtendedPath.Length) : entry);
                             else
@@ -181,7 +187,7 @@ namespace LocalBackup
             return totals;
         }
 
-        public static BackupReport Run(BackupSettings settings, Action<BackupProgress> progress)
+        public static BackupReport Run(BackupSettings settings, Action<BackupProgress> progress, AppState state = null)
         {
             BackupReport report = new BackupReport { StartedUtc = DateTime.UtcNow };
             FolderTotals totals = null;
@@ -190,6 +196,8 @@ namespace LocalBackup
             {
                 BindFolders(settings);
                 report.FoldersBound = true;
+                if (settings.Rules == null) settings.Rules = new BackupRules();
+                var policy = new BackupPolicyRun(settings, state, report);
                 string targetRoot = settings.TargetRoot ?? settings.Target;
                 if (progress != null)
                 {
@@ -214,6 +222,8 @@ namespace LocalBackup
                             try
                             {
                                 FileAttributes attributes = File.GetAttributes(WindowsPath(entry));
+                                if (policy.IsHistory(relativeEntry))
+                                    throw new IOException("Это имя зарезервировано для истории версий задания.");
                                 if ((attributes & Link) != 0)
                                     report.Links++;
                                 else if ((attributes & DirectoryFlag) != 0)
@@ -225,8 +235,7 @@ namespace LocalBackup
                                     {
                                         Action<long> transfer = progress == null ? (Action<long>)null :
                                             bytes => PublishProgress(progress, totals, completed + Math.Min(weight, bytes), processed, relativeEntry, false);
-                                        if (CopyNewFile(entry, Path.Combine(to, Path.GetFileName(entry)), transfer)) report.Copied++;
-                                        else report.Existing++;
+                                        policy.Copy(entry, Path.Combine(to, Path.GetFileName(entry)), relativeEntry, transfer);
                                     }
                                     finally
                                     {
@@ -249,6 +258,7 @@ namespace LocalBackup
                         report.AddError(relative.Length == 0 ? from : relative, ex);
                     }
                 }
+                policy.Finish();
             }
             catch (Exception ex)
             {
@@ -268,9 +278,9 @@ namespace LocalBackup
             progress(new BackupProgress { Percent = percent, ProcessedFiles = files, TotalFiles = Math.Max(files, totals.Files), File = path });
         }
 
-        private static bool CopyNewFile(string source, string destination, Action<long> progress)
+        internal static bool CopyNewFile(string source, string destination, Action<long> progress, Action<string> replace = null)
         {
-            if (HasExistingFile(destination)) return false;
+            if (replace == null && HasExistingFile(destination)) return false;
             string temporary = Path.Combine(Path.GetDirectoryName(destination), ".local-backup-" + Guid.NewGuid().ToString("N") + ".tmp");
             temporary = WindowsPath(temporary);
             source = WindowsPath(source);
@@ -310,6 +320,13 @@ namespace LocalBackup
                 if ((attributes & FileAttributes.ReadOnly) != 0)
                     File.SetAttributes(temporary, attributes);
 
+                if (replace != null)
+                {
+                    replace(temporary);
+                    cleanUpTemporary = false;
+                    return true;
+                }
+
                 try
                 {
                     File.Move(temporary, destination);
@@ -334,7 +351,17 @@ namespace LocalBackup
             }
         }
 
-        private static bool HasExistingFile(string path)
+        internal static void ReplaceFile(string staged, string destination)
+        {
+            const uint replaceExistingAndWriteThrough = 0x1 | 0x8;
+            if (!MoveFileEx(WindowsPath(staged), WindowsPath(destination), replaceExistingAndWriteThrough))
+            {
+                var error = new Win32Exception();
+                throw new IOException("Не удалось заменить копию: " + error.Message, error);
+            }
+        }
+
+        internal static bool HasExistingFile(string path)
         {
             FileAttributes? attributes = AttributesIfPresent(path);
             if (!attributes.HasValue) return false;
@@ -361,7 +388,7 @@ namespace LocalBackup
             return full.Length == 3 ? full : full.TrimEnd('\\');
         }
 
-        private static void CheckDirectory(string path, string existingRoot, bool create = true)
+        internal static void CheckDirectory(string path, string existingRoot, bool create = true)
         {
             var missing = new Stack<string>();
             bool allowCreate = existingRoot != null;
@@ -385,14 +412,14 @@ namespace LocalBackup
                 while (missing.Count > 0) Directory.CreateDirectory(WindowsPath(missing.Pop()));
         }
 
-        private static FileAttributes? AttributesIfPresent(string path)
+        internal static FileAttributes? AttributesIfPresent(string path)
         {
             try { return File.GetAttributes(WindowsPath(path)); }
             catch (FileNotFoundException) { return null; }
             catch (DirectoryNotFoundException) { return null; }
         }
 
-        private static string WindowsPath(string path)
+        internal static string WindowsPath(string path)
         {
             return path.Length >= 248 && !path.StartsWith(ExtendedPath, StringComparison.Ordinal)
                 ? ExtendedPath + path : path;
@@ -412,7 +439,7 @@ namespace LocalBackup
                 throw new IOException("Буква диска теперь принадлежит другому тому: " + role + ".");
         }
 
-        private static bool IsFileError(Exception ex)
+        internal static bool IsFileError(Exception ex)
         {
             return ex is IOException || ex is UnauthorizedAccessException || ex is ArgumentException || ex is NotSupportedException;
         }
@@ -430,5 +457,9 @@ namespace LocalBackup
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool CopyFileEx(string source, string target, CopyProgressRoutine progress, IntPtr data, IntPtr cancel, uint flags);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool MoveFileEx(string source, string target, uint flags);
     }
 }
