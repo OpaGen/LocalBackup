@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Globalization;
@@ -25,23 +26,34 @@ namespace LocalBackup
         };
 
         private readonly ProfileStore profiles;
-        private AppState state;
+        private readonly System.Threading.SemaphoreSlim saveQueue = new System.Threading.SemaphoreSlim(1);
         private JobItem currentJob;
-        private BackupSettings saved = new BackupSettings();
+        private BackupSettings saved { get { return currentJob.Saved; } }
+        private BackupReport report { get { return currentJob.Report; } }
         private BackupRules rules = new BackupRules();
-        private BackupReport report;
-        private bool busy;
-        private bool legacyTarget;
+        private bool loadingJobs = true;
+        private int activeOperations;
         private bool loadingFolders;
-        private bool scheduledProgressVisible;
         private int statisticsRequest;
+        private int jobSelection;
+        private int folderRequest;
+        private System.Threading.CancellationTokenSource statisticsCancellation;
         private string historyLocation;
 
         private sealed class JobItem
         {
             public readonly AppState State;
+            public BackupSettings Saved = new BackupSettings();
             public BackupSettings Draft;
+            public BackupReport Report;
+            public BackupProgress Progress;
             public string Name;
+            public string Note = "";
+            public bool Warning;
+            public bool IsSaved;
+            public bool Busy;
+            public bool Polling;
+            public int Operation;
 
             public JobItem(AppState state, string name) { State = state; Name = name; }
             public override string ToString() { return Name; }
@@ -58,6 +70,10 @@ namespace LocalBackup
         private readonly TextBox configurationLocation = new TextBox();
         private readonly TextBox source = new TextBox();
         private readonly TextBox target = new TextBox();
+        private readonly CheckBox appendSourceName = new CheckBox
+        {
+            Text = "Добавлять имя папки-источника", Checked = true, Dock = DockStyle.Fill, Margin = Padding.Empty
+        };
         private readonly ComboBox mode = new ComboBox();
         private readonly ComboBox day = new ComboBox();
         private readonly DateTimePicker date = new DateTimePicker();
@@ -131,10 +147,11 @@ namespace LocalBackup
             shell.Controls.Add(content, 1, 0);
             Controls.Add(shell);
 
-            sourcePicker.Click += delegate { ChooseFolder(source, "Выберите папку с исходными файлами."); };
-            targetPicker.Click += delegate { ChooseFolder(target, "Выберите родительскую папку для резервных копий."); };
+            sourcePicker.Click += async delegate { await ChooseFolder(source, "Выберите папку с исходными файлами."); };
+            targetPicker.Click += async delegate { await ChooseFolder(target, "Выберите папку для резервных копий."); };
             source.TextChanged += delegate { if (!loadingFolders) ShowDestination(); };
-            target.TextChanged += delegate { OnTargetEdited(); };
+            target.TextChanged += delegate { if (!loadingFolders) ShowDestination(); };
+            appendSourceName.CheckedChanged += delegate { if (!loadingFolders) ShowDestination(); };
             backupTab.Click += delegate { SelectPage(false); };
             settingsTab.Click += delegate { SelectPage(true); };
             addJob.Click += delegate { AddJob(); };
@@ -152,27 +169,23 @@ namespace LocalBackup
             openHistory.Click += delegate { OpenHistory(); };
             FormClosing += delegate(object sender, FormClosingEventArgs e)
             {
-                if (busy && e.CloseReason == CloseReason.UserClosing)
+                if (activeOperations != 0 && e.CloseReason == CloseReason.UserClosing)
                 {
                     e.Cancel = true;
-                    SetNote("Дождитесь окончания операции.", false);
+                    SetNote("Дождитесь завершения заданий перед закрытием окна.", false);
                 }
             };
-            timer.Tick += delegate
+            timer.Tick += async delegate
             {
-                if (busy) return;
-                if (LoadReport())
-                {
-                    if (report.Scheduled) EndProgress(report);
-                    if (settingsPage.Visible) RefreshDashboardFromEvent();
-                }
-                ShowScheduledProgress();
                 ShowSchedule();
+                await RefreshStatus(currentJob);
             };
-            FormClosed += delegate { timer.Dispose(); paths.Dispose(); };
+            FormClosed += delegate { CancelDashboard(); timer.Dispose(); paths.Dispose(); };
 
-            LoadJobs();
             SelectPage(false);
+            refresh.Enabled = false;
+            UpdateInputs();
+            Shown += async delegate { await LoadJobs(); };
             timer.Start();
         }
 
@@ -227,9 +240,9 @@ namespace LocalBackup
         {
             var panel = MakeTable(Padding.Empty, 1);
             panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            AddRow(panel, Folders(), 236);
+            AddRow(panel, Folders(), 260);
             AddRow(panel, Schedule(), 123);
-            AddRow(panel, LatestRun(), 174);
+            AddRow(panel, LatestRun(), 150);
             AddRow(panel, Actions(), 59);
             AddRow(panel, new Panel(), 0);
             return panel;
@@ -247,7 +260,8 @@ namespace LocalBackup
             AddRow(panel, MakeLabel("Источник", 10, Muted), 19);
             AddRow(panel, PathRow(source, sourcePicker, "Папка-источник"), 33);
             AddRow(panel, MakeLabel("Куда сохранить", 10, Muted), 22);
-            AddRow(panel, PathRow(target, targetPicker, "Родительская папка копии"), 33);
+            AddRow(panel, PathRow(target, targetPicker, "Папка назначения"), 33);
+            AddRow(panel, appendSourceName, 24);
             AddRow(panel, destination, 24);
             AddRow(panel, new Panel { TabStop = false }, 0);
             return panel;
@@ -408,24 +422,42 @@ namespace LocalBackup
             ShowJobSubtitle();
             AcceptButton = dashboard ? null : run;
             if (dashboard) RefreshDashboardFromEvent();
+            else CancelDashboard();
         }
 
-        private void LoadJobs()
+        private async Task LoadJobs()
         {
+            string failure = null;
             try
             {
-                foreach (AppState profile in profiles.List())
+                List<JobItem> items = await Task.Run(() =>
                 {
-                    string name;
-                    try { name = ProfileStore.DisplayName(profile.LoadSettings()); }
-                    catch (InvalidOperationException) { name = "Настройки повреждены"; }
-                    jobList.Items.Add(new JobItem(profile, name));
-                }
+                    var jobs = new List<JobItem>();
+                    foreach (AppState profile in profiles.List())
+                    {
+                        try
+                        {
+                            BackupSettings settings = profile.LoadSettings();
+                            jobs.Add(new JobItem(profile, ProfileStore.DisplayName(settings)) { Saved = settings, IsSaved = true });
+                        }
+                        catch (Exception ex)
+                        {
+                            if (!(ex is IOException || ex is InvalidOperationException || ex is UnauthorizedAccessException)) throw;
+                            jobs.Add(new JobItem(profile, "Настройки недоступны") { IsSaved = true, Note = ex.Message, Warning = true });
+                        }
+                    }
+                    return jobs;
+                });
+                if (IsDisposed) return;
+                jobList.Items.AddRange(items.ToArray());
             }
-            catch (Exception ex) { SetNote("Не удалось прочитать задания: " + ex.Message, true); }
+            catch (Exception ex) { failure = "Не удалось прочитать задания: " + ex.Message; }
 
+            if (IsDisposed) return;
+            loadingJobs = false;
             if (jobList.Items.Count == 0) AddJob();
             else jobList.SelectedIndex = 0;
+            if (failure != null) SetNote(failure, true);
         }
 
         private void AddJob()
@@ -445,37 +477,47 @@ namespace LocalBackup
             if (currentJob != null)
             {
                 BackupSettings draft = Draft();
-                currentJob.Draft = HasEdits(draft) || !state.HasSettings ? draft : null;
+                currentJob.Draft = HasEdits(draft) || !currentJob.IsSaved ? draft : null;
                 if (!string.IsNullOrWhiteSpace(draft.Name)) currentJob.Name = draft.Name;
             }
 
             currentJob = item;
-            state = item.State;
-            statisticsRequest++;
-            report = null;
-            scheduledProgressVisible = false;
-            copyProgress.Style = ProgressBarStyle.Continuous;
-            copyProgress.Value = 0;
-            progressPercent.Text = "—";
-            progressNote.Text = "Ожидание запуска";
-            copied.Text = updated.Text = removed.Text = existing.Text = errors.Text = "—";
-            reportTitle.Text = "Последний запуск";
-            details.Visible = false;
-            SetNote("", false);
-            saved = new BackupSettings();
-            try { saved = state.LoadSettings(); }
-            catch (Exception ex) { SetNote("Не удалось прочитать настройки: " + ex.Message, true); }
+            int selection = ++jobSelection;
+            folderRequest++;
+            CancelDashboard();
             LoadEditorFields(item.Draft ?? saved);
-            configurationLocation.Text = state.HasSettings ? Path.Combine(state.DirectoryPath, "settings.xml") : "Задание ещё не сохранено";
-            LoadReport();
-            ShowScheduledProgress();
+            configurationLocation.Text = item.IsSaved ? Path.Combine(item.State.DirectoryPath, "settings.xml") : "Задание ещё не сохранено";
+            DisplayStatus(item);
+            RenderNote(item.Note, item.Warning);
             if (settingsPage.Visible) RefreshDashboardFromEvent();
             jobList.Invalidate();
+            RefreshStatusFromEvent(item);
+            RefreshEditorFromEvent(item, selection);
+        }
+
+        private async void RefreshEditorFromEvent(JobItem job, int selection)
+        {
+            if (!job.IsSaved || job.Busy || job.Draft != null) return;
+            int operation = job.Operation;
+            try
+            {
+                BackupSettings settings = await Task.Run(() => job.State.LoadSettings());
+                if (IsDisposed || selection != jobSelection || operation != job.Operation || HasEdits(Draft())) return;
+                job.Saved = settings;
+                job.Name = ProfileStore.DisplayName(settings);
+                LoadEditorFields(settings);
+                jobList.Invalidate();
+            }
+            catch (Exception ex)
+            {
+                if (!IsDisposed && selection == jobSelection && operation == job.Operation)
+                    SetJobNote(job, "Не удалось прочитать настройки. " + ex.Message, true);
+            }
         }
 
         private void ShowJobSubtitle()
         {
-            subtitle.Text = currentJob == null ? "" : "Задание  ·  " + currentJob.Name;
+            subtitle.Text = currentJob == null ? "Загружаю задания…" : "Задание  ·  " + currentJob.Name;
         }
 
         private void DrawJob(object sender, DrawItemEventArgs e)
@@ -485,7 +527,7 @@ namespace LocalBackup
             bool selected = (e.State & DrawItemState.Selected) != 0;
             using (var fill = new SolidBrush(selected ? Color.FromArgb(48, 86, 76) : Rail))
                 e.Graphics.FillRectangle(fill, Rectangle.Inflate(e.Bounds, 0, -2));
-            string label = item.Name + (item.Draft == null ? "" : "  •");
+            string label = item.Name + (item.Busy ? "  …" : item.Draft == null ? "" : "  •");
             TextRenderer.DrawText(e.Graphics, label, jobList.Font, Rectangle.Inflate(e.Bounds, -10, 0),
                 Color.White, TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
             if (selected) e.DrawFocusRectangle();
@@ -493,13 +535,41 @@ namespace LocalBackup
 
         private async void RefreshDashboardFromEvent() { await RefreshDashboard(); }
 
+        private void CancelDashboard()
+        {
+            statisticsRequest++;
+            if (statisticsCancellation != null)
+            {
+                statisticsCancellation.Cancel();
+                statisticsCancellation = null;
+            }
+        }
+
         private async Task RefreshDashboard()
         {
-            int request = ++statisticsRequest;
+            JobItem job = currentJob;
+            if (job == null) return;
+            CancelDashboard();
+            int request = statisticsRequest;
+            var lifetime = new System.Threading.CancellationTokenSource();
+            statisticsCancellation = lifetime;
             refresh.Enabled = false;
+            openHistory.Enabled = false;
+            historyLocation = null;
+            savedSource.Text = savedTarget.Text = "Загрузка…";
+            lastSync.Text = savedSchedule.Text = savedRules.Text = "—";
+            sourceSize.Text = targetSize.Text = "—";
+            sourceFiles.Text = targetFiles.Text = "";
             try
             {
-                BackupSettings profile = state.LoadSettings();
+                var snapshot = await Task.Run(() =>
+                {
+                    BackupSettings settings = job.State.LoadSettings();
+                    string folder = string.IsNullOrEmpty(settings.Target) ? null : BackupHistory.Location(settings.Target, job.State.ProfileId);
+                    return Tuple.Create(settings, folder != null && Directory.Exists(BackupEngine.WindowsPath(folder)) ? folder : null);
+                }, lifetime.Token);
+                if (IsDisposed || request != statisticsRequest) return;
+                BackupSettings profile = snapshot.Item1;
                 savedSource.Text = profile.Source ?? "Папка не сохранена";
                 savedTarget.Text = profile.Target ?? "Папка не сохранена";
                 paths.SetToolTip(savedSource, profile.Source);
@@ -509,20 +579,19 @@ namespace LocalBackup
                     : "Ещё не зарегистрирована";
                 savedSchedule.Text = ScheduleDescription(profile);
                 savedRules.Text = DescribeRules(profile.Rules ?? new BackupRules());
-                string history = string.IsNullOrEmpty(profile.Target) ? null : BackupHistory.Location(profile.Target, state.ProfileId);
-                historyLocation = history;
-                openHistory.Enabled = history != null && Directory.Exists(BackupEngine.WindowsPath(history));
+                historyLocation = snapshot.Item2;
+                openHistory.Enabled = historyLocation != null;
+                string history = string.IsNullOrEmpty(profile.Target) ? null : BackupHistory.Location(profile.Target, job.State.ProfileId);
                 sourceSize.Text = string.IsNullOrEmpty(profile.Source) ? "—" : "Считаю…";
                 targetSize.Text = string.IsNullOrEmpty(profile.Target) ? "—" : "Считаю…";
                 sourceFiles.Text = targetFiles.Text = "";
-                FolderTotals[] totals = await Task.Run(() => new[]
-                {
-                    BackupEngine.Measure(profile.Source, profile.SourceVolume),
-                    BackupEngine.Measure(profile.Target, profile.TargetVolume, profile.TargetRoot, history == null ? null : Path.GetFileName(history))
-                });
+                var stats = await Task.Run(() => Tuple.Create(
+                    BackupEngine.Measure(profile.Source, profile.SourceVolume, cancellation: lifetime.Token),
+                    BackupEngine.Measure(profile.Target, profile.TargetVolume, profile.TargetRoot,
+                        history == null ? null : Path.GetFileName(history), lifetime.Token)), lifetime.Token);
                 if (IsDisposed || request != statisticsRequest) return;
-                ShowTotals(profile.Source, totals[0], sourceSize, sourceFiles);
-                ShowTotals(profile.Target, totals[1], targetSize, targetFiles);
+                ShowTotals(profile.Source, stats.Item1, sourceSize, sourceFiles);
+                ShowTotals(profile.Target, stats.Item2, targetSize, targetFiles);
             }
             catch (Exception ex)
             {
@@ -530,7 +599,12 @@ namespace LocalBackup
                 sourceSize.Text = targetSize.Text = "—";
                 sourceFiles.Text = "Ошибка чтения данных: " + ex.Message;
             }
-            finally { if (!IsDisposed && request == statisticsRequest) refresh.Enabled = true; }
+            finally
+            {
+                if (statisticsCancellation == lifetime) statisticsCancellation = null;
+                lifetime.Dispose();
+                if (!IsDisposed && request == statisticsRequest) refresh.Enabled = true;
+            }
         }
 
         private static string DescribeRules(BackupRules value)
@@ -645,17 +719,19 @@ namespace LocalBackup
             picker.CustomFormat = format;
         }
 
-        private void ChooseFolder(TextBox field, string description)
+        private async Task ChooseFolder(TextBox field, string description)
         {
+            JobItem job = currentJob;
+            int request = ++folderRequest;
+            int operation = job.Operation;
+            string previous = field.Text;
+            bool exists = await Task.Run(() => Directory.Exists(previous));
+            if (IsDisposed || request != folderRequest || job.Busy || operation != job.Operation) return;
             using (var dialog = new FolderBrowserDialog { Description = description, ShowNewFolderButton = field == target })
             {
-                if (Directory.Exists(field.Text)) dialog.SelectedPath = field.Text;
-                if (dialog.ShowDialog(this) == DialogResult.OK)
-                {
+                if (exists) dialog.SelectedPath = previous;
+                if (dialog.ShowDialog(this) == DialogResult.OK && request == folderRequest && operation == job.Operation)
                     field.Text = dialog.SelectedPath;
-                    if (field == target) legacyTarget = false;
-                    ShowDestination();
-                }
             }
         }
 
@@ -666,11 +742,11 @@ namespace LocalBackup
             rules = fields.Rules ?? new BackupRules();
             source.Text = fields.Source ?? "";
             target.Text = fields.TargetRoot ?? fields.Target ?? "";
+            appendSourceName.Checked = fields.TargetRoot != null || fields.Target == null;
             mode.SelectedIndex = (int)fields.Mode;
             day.SelectedIndex = Math.Max(0, Array.IndexOf(Days, fields.Day));
             date.Value = fields.Date;
             time.Value = DateTime.Today.AddMinutes(fields.MinuteOfDay);
-            legacyTarget = fields.TargetRoot == null && !string.IsNullOrEmpty(fields.Target);
             loadingFolders = false;
             ShowJobSubtitle();
             ShowDestination();
@@ -678,28 +754,19 @@ namespace LocalBackup
             UpdateInputs();
         }
 
-        private void OnTargetEdited()
-        {
-            if (loadingFolders) return;
-            legacyTarget = false;
-            ShowDestination();
-        }
-
         private void ShowDestination()
         {
             string from = source.Text.Trim();
             string to = target.Text.Trim();
-            if (from.Length == 0 || to.Length == 0)
+            if (to.Length == 0 || appendSourceName.Checked && from.Length == 0)
             {
-                destination.Text = "Папка копии получит имя источника.";
+                destination.Text = appendSourceName.Checked ? "Папка копии получит имя источника." : "Выберите папку для копии.";
                 paths.SetToolTip(destination, null);
                 return;
             }
             try
             {
-                destination.Text = legacyTarget
-                    ? "Сохранённый путь копии  ·  " + to
-                    : "Итоговый путь  ·  " + BackupEngine.DestinationPath(from, to);
+                destination.Text = "Итоговый путь  ·  " + (appendSourceName.Checked ? BackupEngine.DestinationPath(from, to) : to);
             }
             catch (ArgumentException) { destination.Text = "Проверьте пути к папкам."; }
             paths.SetToolTip(destination, destination.Text);
@@ -714,8 +781,8 @@ namespace LocalBackup
                 Name = jobName.Text.Trim(),
                 Rules = rules,
                 Source = from,
-                Target = legacyTarget ? to : null,
-                TargetRoot = legacyTarget ? null : to,
+                Target = appendSourceName.Checked ? null : to,
+                TargetRoot = appendSourceName.Checked ? to : null,
                 SourceVolume = string.Equals(from.TrimEnd('\\'), (saved.Source ?? "").TrimEnd('\\'), StringComparison.OrdinalIgnoreCase) ? saved.SourceVolume : null,
                 TargetVolume = string.Equals(to.TrimEnd('\\'), (saved.TargetRoot ?? saved.Target ?? "").TrimEnd('\\'), StringComparison.OrdinalIgnoreCase) ? saved.TargetVolume : null,
                 Mode = (ScheduleMode)mode.SelectedIndex,
@@ -745,69 +812,99 @@ namespace LocalBackup
 
         private async Task CopyNow()
         {
+            JobItem job = currentJob;
+            if (job == null || job.Busy) return;
             BackupSettings draft = Draft();
-            SetBusy(true, "Подготавливаю задание…");
+            bool needsSave = !job.IsSaved || HasEdits(draft);
+            StartOperation(job, "Подготавливаю задание…");
             var throttle = Stopwatch.StartNew();
-            var progress = new Progress<BackupProgress>(update => { if (busy) ShowProgress(update); });
+            int operation = job.Operation;
+            var progress = new Progress<BackupProgress>(update =>
+            {
+                if (job.Busy && operation == job.Operation) UpdateProgress(job, update);
+            });
             try
             {
-                if (!state.HasSettings || HasEdits(draft)) await PersistJob(draft);
-                ShowProgress(new BackupProgress { Scanning = true });
-                BackupReport result = await Task.Run(() => BackupJob.RunManual(state, saved, update =>
+                if (needsSave) await PersistJob(job, draft);
+                UpdateProgress(job, new BackupProgress { Scanning = true });
+                BackupSettings expected = job.Saved;
+                BackupReport result = await Task.Run(() => BackupJob.RunManual(job.State, expected, update =>
                 {
                     if (!update.Scanning && update.Percent < 100 && throttle.ElapsedMilliseconds < 120) return;
                     throttle.Restart();
                     ((IProgress<BackupProgress>)progress).Report(update);
                 }));
-                ShowReport(result);
-                EndProgress(result);
-                if (settingsPage.Visible) RefreshDashboardFromEvent();
-                SetNote(ResultMessage(result), result.Errors > 0);
+                job.Report = result;
+                job.Progress = null;
+                SetJobNote(job, ResultMessage(result), result.Errors > 0);
+                if (currentJob == job && settingsPage.Visible) RefreshDashboardFromEvent();
             }
-            catch (Exception ex) { EndProgress(null); SetNote(ex.Message, true); }
-            finally { SetBusy(false, null); }
+            catch (Exception ex) { job.Progress = null; SetJobNote(job, ex.Message, true); }
+            finally { FinishOperation(job); }
         }
 
         private async Task SaveConfiguration()
         {
+            JobItem job = currentJob;
+            if (job == null || job.Busy) return;
             BackupSettings settings = Draft();
-            SetBusy(true, "Сохраняю настройки…");
+            StartOperation(job, "Сохраняю настройки…");
             try
             {
-                await PersistJob(settings);
-                SetNote("Задание сохранено.", false);
+                await PersistJob(job, settings);
+                SetJobNote(job, "Задание сохранено.", false);
+            }
+            catch (Exception ex) { SetJobNote(job, "Ошибка сохранения. " + ex.Message, true); }
+            finally { FinishOperation(job); }
+        }
+
+        private async Task PersistJob(JobItem job, BackupSettings settings)
+        {
+            await saveQueue.WaitAsync();
+            try { await Task.Run(() => profiles.Save(job.State, settings, Application.ExecutablePath)); }
+            finally { saveQueue.Release(); }
+            job.Saved = settings;
+            job.IsSaved = true;
+            job.Name = settings.Name;
+            job.Draft = null;
+            if (IsDisposed) return;
+            jobList.Invalidate();
+            if (currentJob == job)
+            {
+                LoadEditorFields(settings);
+                configurationLocation.Text = Path.Combine(job.State.DirectoryPath, "settings.xml");
+                if (settingsPage.Visible) RefreshDashboardFromEvent();
+            }
+        }
+
+        private async void RefreshStatusFromEvent(JobItem job) { await RefreshStatus(job); }
+
+        private async Task RefreshStatus(JobItem job)
+        {
+            if (job == null || !job.IsSaved || job.Polling || job.Busy) return;
+            job.Polling = true;
+            int operation = job.Operation;
+            try
+            {
+                var snapshot = await Task.Run(() => Tuple.Create(job.State.LoadReport(), job.State.LoadProgress()));
+                if (IsDisposed || job.Busy || operation != job.Operation) return;
+                BackupReport latest = snapshot.Item1;
+                bool changed = latest != null && (job.Report == null || latest.FinishedUtc > job.Report.FinishedUtc);
+                bool progressChanged = job.Progress != null || snapshot.Item2 != null;
+                if (changed) job.Report = latest;
+                job.Progress = snapshot.Item2;
+                if (currentJob == job)
+                {
+                    if (changed || progressChanged) DisplayStatus(job);
+                    if (changed && settingsPage.Visible) RefreshDashboardFromEvent();
+                }
             }
             catch (Exception ex)
             {
-                SetNote("Ошибка сохранения.", true);
-                MessageBox.Show(this, ex.Message, "Local Backup", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                if (!IsDisposed && !job.Busy && operation == job.Operation)
+                    SetJobNote(job, "Не удалось прочитать статус. " + ex.Message, true);
             }
-            finally { SetBusy(false, null); }
-        }
-
-        private async Task PersistJob(BackupSettings settings)
-        {
-            await Task.Run(() => profiles.Save(state, settings, Application.ExecutablePath));
-            saved = settings;
-            currentJob.Name = settings.Name;
-            currentJob.Draft = null;
-            LoadEditorFields(saved);
-            configurationLocation.Text = Path.Combine(state.DirectoryPath, "settings.xml");
-            jobList.Invalidate();
-            if (settingsPage.Visible) RefreshDashboardFromEvent();
-        }
-
-        private bool LoadReport()
-        {
-            try
-            {
-                BackupReport latest = state.LoadReport();
-                if (latest == null || (report != null && latest.FinishedUtc == report.FinishedUtc)) return false;
-                ShowReport(latest);
-                return true;
-            }
-            catch (Exception ex) { SetNote("Не удалось прочитать результат: " + ex.Message, true); }
-            return false;
+            finally { job.Polling = false; }
         }
 
         private void ShowProgress(BackupProgress progress)
@@ -827,30 +924,36 @@ namespace LocalBackup
                 (string.IsNullOrEmpty(progress.File) ? "" : "  ·  " + progress.File);
         }
 
-        private void ShowScheduledProgress()
+        private void UpdateProgress(JobItem job, BackupProgress progress)
         {
-            try
+            job.Progress = progress;
+            if (!IsDisposed && currentJob == job) ShowProgress(progress);
+        }
+
+        private void DisplayStatus(JobItem job)
+        {
+            if (job.Report != null) ShowReport(job.Report);
+            else
             {
-                BackupProgress progress = state.LoadProgress();
-                if (progress != null)
-                {
-                    scheduledProgressVisible = true;
-                    ShowProgress(progress);
-                }
-                else if (scheduledProgressVisible)
-                {
-                    scheduledProgressVisible = false;
-                    EndProgress(report);
-                }
+                copied.Text = updated.Text = removed.Text = existing.Text = errors.Text = "—";
+                reportTitle.Text = "Последний запуск";
+                details.Visible = false;
             }
-            catch (IOException) { }
-            catch (InvalidOperationException) { }
-            catch (UnauthorizedAccessException) { }
+
+            if (job.Progress != null) ShowProgress(job.Progress);
+            else if (job.Report != null && !job.Busy) EndProgress(job.Report);
+            else
+            {
+                copyProgress.Style = ProgressBarStyle.Continuous;
+                copyProgress.Value = 0;
+                progressPercent.Text = "—";
+                progressNote.Text = "Ожидание запуска";
+            }
         }
 
         private void EndProgress(BackupReport result)
         {
-            bool checkedFolders = result != null && (result.FoldersBound || result.Scheduled && result.Errors == 0);
+            bool checkedFolders = result != null && (result.FoldersBound || result.Errors == 0);
             copyProgress.Style = ProgressBarStyle.Continuous;
             copyProgress.Value = checkedFolders ? 100 : 0;
             progressPercent.Text = checkedFolders ? "100 %" : "—";
@@ -865,7 +968,6 @@ namespace LocalBackup
 
         private void ShowReport(BackupReport latest)
         {
-            report = latest;
             reportTitle.Text = "Последний запуск  ·  " + latest.FinishedUtc.ToLocalTime().ToString("dd.MM.yyyy HH:mm", Russian) +
                 (latest.Scheduled ? "  ·  по расписанию" : "  ·  вручную");
             copied.Text = latest.Copied.ToString("N0", Russian);
@@ -907,7 +1009,7 @@ namespace LocalBackup
 
         private void ShowSchedule()
         {
-            if (loadingFolders) return;
+            if (currentJob == null || loadingFolders) return;
             bool edited = mode.SelectedIndex != (int)saved.Mode;
             if (mode.SelectedIndex > 0)
             {
@@ -931,31 +1033,62 @@ namespace LocalBackup
                 : "Сохранённое расписание  ·  ближайшая дата " + next.ToString("dd.MM.yyyy 'в' HH:mm", Russian);
         }
 
-        private void SetBusy(bool active, string message)
+        private void StartOperation(JobItem job, string message)
         {
-            busy = active;
+            job.Operation++;
+            job.Busy = true;
+            job.Progress = null;
+            activeOperations++;
             UpdateInputs();
-            if (message != null) SetNote(message, false);
-            UseWaitCursor = active;
+            SetJobNote(job, message, false);
+            jobList.Invalidate();
+        }
+
+        private void FinishOperation(JobItem job)
+        {
+            job.Busy = false;
+            activeOperations--;
+            if (IsDisposed) return;
+            if (currentJob == job)
+            {
+                DisplayStatus(job);
+                UpdateInputs();
+            }
+            jobList.Invalidate();
         }
 
         private void SetNote(string message, bool warning)
         {
+            if (currentJob != null) SetJobNote(currentJob, message, warning);
+            else RenderNote(message, warning);
+        }
+
+        private void SetJobNote(JobItem job, string message, bool warning)
+        {
+            job.Note = message;
+            job.Warning = warning;
+            if (!IsDisposed && currentJob == job) RenderNote(message, warning);
+        }
+
+        private void RenderNote(string message, bool warning)
+        {
             runNote.Text = message;
             runNote.ForeColor = warning ? Warning : Muted;
             runNote.AccessibleDescription = message;
+            paths.SetToolTip(runNote, message);
         }
 
         private void UpdateInputs()
         {
-            jobName.Enabled = jobList.Enabled = addJob.Enabled = !busy;
-            editRules.Enabled = !busy;
-            source.Enabled = target.Enabled = sourcePicker.Enabled = targetPicker.Enabled = !busy;
-            mode.Enabled = run.Enabled = save.Enabled = !busy;
-            time.Enabled = !busy && mode.SelectedIndex > 0;
+            bool editable = currentJob != null && !currentJob.Busy;
+            jobList.Enabled = addJob.Enabled = !loadingJobs;
+            jobName.Enabled = editRules.Enabled = appendSourceName.Enabled = editable;
+            source.Enabled = target.Enabled = sourcePicker.Enabled = targetPicker.Enabled = editable;
+            mode.Enabled = run.Enabled = save.Enabled = editable;
+            time.Enabled = editable && mode.SelectedIndex > 0;
             day.Visible = mode.SelectedIndex == (int)ScheduleMode.Weekly;
             date.Visible = mode.SelectedIndex == (int)ScheduleMode.Once;
-            day.Enabled = date.Enabled = !busy;
+            day.Enabled = date.Enabled = editable;
         }
 
         private static TableLayoutPanel MakeCard(int columns)

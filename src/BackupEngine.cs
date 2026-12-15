@@ -4,6 +4,7 @@ using System.ComponentModel;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 
 namespace LocalBackup
 {
@@ -131,8 +132,10 @@ namespace LocalBackup
             return Path.Combine(targetRoot, name);
         }
 
-        public static FolderTotals Measure(string folder, string expectedVolume = null, string parent = null, string excludedFolder = null)
+        public static FolderTotals Measure(string folder, string expectedVolume = null, string parent = null, string excludedFolder = null,
+            CancellationToken cancellation = default(CancellationToken))
         {
+            cancellation.ThrowIfCancellationRequested();
             var totals = new FolderTotals();
             if (string.IsNullOrWhiteSpace(folder)) return totals;
             var pending = new Stack<string>();
@@ -150,12 +153,14 @@ namespace LocalBackup
             }
             while (pending.Count != 0)
             {
+                cancellation.ThrowIfCancellationRequested();
                 try
                 {
                     string current = pending.Pop();
                     CheckDirectory(current, null);
                     foreach (string entry in Directory.EnumerateFileSystemEntries(WindowsPath(current)))
                     {
+                        cancellation.ThrowIfCancellationRequested();
                         try
                         {
                             FileAttributes attrs = File.GetAttributes(WindowsPath(entry));
